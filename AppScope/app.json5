@@ -1,0 +1,10 @@
+{
+  "app": {
+    "bundleName": "com.localride.probe",
+    "vendor": "LocalRide",
+    "versionCode": 1,
+    "versionName": "0.1.0",
+    "icon": "$media:bike",
+    "label": "$string:title"
+  }
+}
