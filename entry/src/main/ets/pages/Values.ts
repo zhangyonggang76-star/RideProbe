@@ -49,3 +49,10 @@ export function decode(key: string, buffer: ArrayBuffer): string {
     return value ? labels[i] + '   ' + value : ''
   } catch { return '' }
 }
+
+export function infoValue(info: string, label: string): string {
+  for (let line of info.split('\n')) {
+    if (line.startsWith(label + '   ')) return line.slice(label.length).trim()
+  }
+  return ''
+}

@@ -2,10 +2,11 @@ import { ble, constant } from '@kit.ConnectivityKit'
 import { abilityAccessCtrl, common } from '@kit.AbilityKit'
 import { preferences } from '@kit.ArkData'
 import { pasteboard } from '@kit.BasicServicesKit'
-import { shortId, family, decode, allowed, channel, preview } from './Values'
+import { shortId, family, decode, allowed, channel, preview, infoValue } from './Values'
 
-const mint = '#9DECC0'
-const muted = '#ACCCC5'
+const blue = '#196BEE'
+const ink = '#18283F'
+const muted = '#566A80'
 
 @Observed
 class Unit {
@@ -48,65 +49,162 @@ function flags(p?: ble.GattProperties): string {
   return tags.join(' · ') || '未标明'
 }
 
+function picture(name: string): Resource {
+  if (family(name) === 'PES 电变') return $r('app.media.shift')
+  if (family(name) === 'C506 SE 码表') return $r('app.media.meter')
+  return $r('app.media.sensor')
+}
+
+function titleOf(name: string): string {
+  if (family(name) === 'PES 电变') return 'Magene PES1'
+  if (family(name) === 'C506 SE 码表') return 'Magene C506 SE'
+  return name || '未命名设备'
+}
+
+@Component
+struct DeviceSummary {
+  @ObjectLink unit: Unit
+  open: () => void = () => {}
+  build() {
+    Row({ space: 12 }) {
+      Image(picture(this.unit.name)).width(66).height(82).objectFit(ImageFit.Contain)
+      Column({ space: 7 }) {
+        Text(titleOf(this.unit.name)).fontSize(18).fontWeight(FontWeight.Bold).fontColor(ink).maxLines(1)
+        Text(this.unit.name || this.unit.id.slice(-5)).fontColor(muted).fontSize(13)
+        Row({ space: 12 }) {
+          Text(this.unit.online ? '● 已连接' : this.unit.busy ? '连接中' : '○ 未连接')
+            .fontColor(this.unit.online ? blue : muted).fontSize(14)
+          if (this.unit.online) {
+            Text('电量 ' + this.unit.battery).fontSize(14).fontColor(ink)
+          }
+        }
+      }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+      Text('›').fontSize(28).fontColor(muted)
+    }.width('100%').padding(16).backgroundColor('#F5FFFFFF').borderRadius(22).onClick(this.open)
+  }
+}
+
 @Component
 struct RideDeviceCard {
   @ObjectLink unit: Unit
   @State expanded: boolean = false
   @State raw: boolean = false
+  @State marked: string = ''
   mark: () => void = () => {}
   connect: () => void = () => {}
   disconnect: () => void = () => {}
   forget: () => void = () => {}
   refresh: () => void = () => {}
+  @Builder
+  field(label: string, value: string) {
+    Row({ space: 10 }) {
+      Text(label).fontSize(15).fontColor(muted)
+      Text(value || '—').fontSize(15).fontColor(ink).layoutWeight(1).textAlign(TextAlign.End)
+    }.width('100%').constraintSize({ minHeight: 39 })
+  }
+  @Builder
+  pending(icon: string, title: string, color: string) {
+    Column({ space: 6 }) {
+      Text(icon).width(32).height(32).fontColor(Color.White).fontWeight(FontWeight.Bold)
+        .textAlign(TextAlign.Center).borderRadius(16).backgroundColor(color)
+      Text(title).fontSize(16).fontWeight(FontWeight.Medium).fontColor(ink)
+      Text('待支持').fontSize(12).fontColor(muted)
+    }.alignItems(HorizontalAlign.Start).padding(15).layoutWeight(1).backgroundColor(Color.White)
+      .borderRadius(18).onClick(() => {
+        this.getUIContext().showAlertDialog({ title: title, message: '此功能尚未接入设备，当前不会修改任何设置。', confirm: { value: '知道了', action: () => {} } })
+      })
+  }
   build() {
-    Column({ space: 10 }) {
+    Column({ space: 13 }) {
       Row() {
-        Column({ space: 5 }) {
-          Text(family(this.unit.name)).fontColor(mint).fontSize(13)
-          Text(this.unit.name || '未命名设备').fontColor(Color.White).fontSize(19).maxLines(2)
-        }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-        Column({ space: 3 }) {
-          Text(this.unit.battery).fontSize(25).fontWeight(FontWeight.Bold).fontColor(mint)
-          Text('设备电量').fontColor(muted).fontSize(12)
+        Column({ space: 9 }) {
+          Text(titleOf(this.unit.name)).fontSize(22).fontWeight(FontWeight.Bold).fontColor(ink)
+          Text(this.unit.name || '未命名设备').fontSize(14).fontColor(muted)
+          Text(this.unit.status).fontColor(this.unit.online ? blue : muted).fontSize(13)
+          Text('电量  ' + this.unit.battery).fontSize(17).fontWeight(FontWeight.Medium).fontColor(ink)
+          if (this.unit.battery !== '—') {
+            Progress({ value: parseInt(this.unit.battery), total: 100, type: ProgressType.Linear })
+              .width('88%').color('#13B594').backgroundColor('#D5E3ED')
+          }
+        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+        Image(picture(this.unit.name)).width('38%').height(154).objectFit(ImageFit.Contain)
+      }.width('100%').padding(6)
+      Row({ space: 10 }) {
+        if (this.unit.online || this.unit.busy) {
+          Button('刷新信息').layoutWeight(1).backgroundColor(blue).enabled(!this.unit.busy).onClick(this.refresh)
+          Button('断开连接').layoutWeight(1).backgroundColor(Color.White).fontColor(ink).onClick(this.disconnect)
+        } else {
+          Button('重新连接').layoutWeight(1).backgroundColor(blue).onClick(this.connect)
+          Button('移除设备').layoutWeight(1).backgroundColor(Color.White).fontColor('#B74842')
+            .onClick(() => {
+              this.getUIContext().showAlertDialog({ title: '移除设备？', message: '仅清除本机保存的设备记录。', primaryButton: { value: '取消', action: () => {} },
+                secondaryButton: { value: '移除', action: this.forget } })
+            })
         }
       }.width('100%')
-      Text(this.unit.status).fontSize(14).fontColor(this.unit.online ? mint : muted)
-      if (this.unit.online && this.unit.subscriptions) {
-        Text(this.unit.subscriptions).fontColor(muted).fontSize(13)
-        if (this.unit.data04 || this.unit.subscriptions.includes('05') || this.unit.subscriptions.includes('06')) {
-          Column({ space: 8 }) {
-            Text('通知次数     05   ' + this.unit.count05 + '       06   ' + this.unit.count06).fontColor(mint)
+      Column() {
+        Text('设备信息').width('100%').fontSize(17).fontWeight(FontWeight.Bold).fontColor(ink).margin({ bottom: 6 })
+        if (family(this.unit.name) === 'PES 电变') {
+          this.field('当前档位', '暂未识别')
+        }
+        this.field('厂商', infoValue(this.unit.info, '厂商'))
+        this.field('型号', infoValue(this.unit.info, '型号'))
+        this.field('固件版本', infoValue(this.unit.info, '固件'))
+        this.field('硬件版本', infoValue(this.unit.info, '硬件'))
+        this.field('软件版本', infoValue(this.unit.info, '软件'))
+      }.padding(16).width('100%').backgroundColor(Color.White).borderRadius(18)
+      if (family(this.unit.name) === 'C506 SE 码表') {
+        Row({ space: 10 }) {
+          this.pending('↗', '快速导航', blue)
+          this.pending('⌖', '我的路线', '#02B6A7')
+        }.width('100%')
+        Row({ space: 10 }) {
+          this.pending('✉', '消息提醒', '#7661D7')
+          this.pending('◎', 'AGNSS 辅助定位', '#E98C27')
+        }.width('100%')
+        Row({ space: 10 }) {
+          this.pending('◫', '数据页设置', '#3985D3')
+          this.pending('⚙', '骑行模式', '#18A678')
+        }.width('100%')
+      } else if (family(this.unit.name) === 'PES 电变') {
+        Row({ space: 10 }) {
+          this.pending('⇄', '变速模式', blue)
+          this.pending('±', '后拨微调', '#02B6A7')
+        }.width('100%')
+        Row({ space: 10 }) {
+          this.pending('⌘', '按键设置', '#7661D7')
+          this.pending('⚙', '齿比配置', '#E98C27')
+        }.width('100%')
+      }
+      Column({ space: 12 }) {
+        Row() {
+          Text('蓝牙诊断').fontWeight(FontWeight.Medium).fontColor(ink).layoutWeight(1)
+          Text(this.expanded ? '收起  ∧' : '展开  ∨').fontSize(14).fontColor(blue)
+        }.width('100%').height(32).onClick(() => { this.expanded = !this.expanded })
+        if (this.expanded) {
+          Text(this.unit.subscriptions || '连接后查看订阅状态').fontColor(muted).fontSize(13)
+          if (this.unit.online) {
+            this.field('通知次数', '05   ' + this.unit.count05 + '     /     06   ' + this.unit.count06)
             Row({ space: 8 }) {
-              Button('标记换挡').onClick(this.mark).backgroundColor('#23695A')
-              Button(this.raw ? '隐藏数据' : '本机预览').onClick(() => { this.raw = !this.raw }).backgroundColor('#315551')
+              if (family(this.unit.name) === 'PES 电变') {
+                Button('标记换挡').backgroundColor(blue).onClick(() => {
+                  this.mark()
+                  this.marked = '已标记 ' + new Date().toTimeString().slice(0, 8)
+                })
+              }
+              Button(this.raw ? '隐藏数据' : '本机预览').backgroundColor('#EDF4FF').fontColor(blue)
+                .onClick(() => { this.raw = !this.raw })
             }
+            if (this.marked) { Text(this.marked).fontSize(13).fontColor(muted) }
             if (this.raw) {
-              Text('原始数据可能含设备标识，请勿分享截图').fontSize(12).fontColor('#F2D28C')
-              Text(this.unit.data04 + '\n' + (this.unit.events || '尚未收到厂商通知')).fontSize(13).fontColor(muted)
+              Text('原始数据可能含设备标识，请勿分享截图').fontSize(12).fontColor('#905919')
+              Text(this.unit.data04 + '\n' + (this.unit.events || '尚未收到厂商通知')).fontSize(13).fontColor(ink)
             }
-          }.padding(12).backgroundColor('#0B2928').width('100%').borderRadius(14).alignItems(HorizontalAlign.Start)
+          }
+          Text(this.unit.details).fontSize(13).fontColor(muted).lineHeight(20).copyOption(CopyOptions.LocalDevice)
         }
-      }
-      if (this.unit.info) {
-        Text(this.unit.info).fontColor(Color.White).fontSize(14).lineHeight(22)
-      }
-      Row({ space: 8 }) {
-        if (this.unit.online || this.unit.busy) {
-          Button('断开').onClick(this.disconnect).backgroundColor('#315551')
-          Button('刷新').onClick(this.refresh).enabled(!this.unit.busy).backgroundColor('#23695A')
-        } else {
-          Button('重连').onClick(this.connect).backgroundColor('#23695A')
-          Button('移除').onClick(this.forget).backgroundColor('#315551')
-        }
-        if (this.unit.details) {
-          Button(this.expanded ? '收起' : '服务详情').backgroundColor('#315551')
-            .onClick(() => { this.expanded = !this.expanded })
-        }
-      }
-      if (this.expanded && this.unit.details) {
-        Text(this.unit.details).fontSize(13).fontColor(muted).lineHeight(20).copyOption(CopyOptions.LocalDevice)
-      }
-    }.padding(16).width('100%').borderRadius(20).alignItems(HorizontalAlign.Start).backgroundColor('#163C38')
+      }.padding(16).alignItems(HorizontalAlign.Start).width('100%').backgroundColor(Color.White).borderRadius(18)
+    }.width('100%')
   }
 }
 
@@ -118,7 +216,9 @@ struct Index {
   @State scanning: boolean = false
   @State status: string = '唤醒码表和电变，再扫描并逐台连接。'
   @State logs: string[] = []
-  @State showLog: boolean = false
+  previous: string = ''
+  @State selected: string = ''
+  scroller: Scroller = new Scroller()
   @State copyState: string = ''
   links: Map<string, Link> = new Map()
   saved?: preferences.Preferences
@@ -158,7 +258,7 @@ struct Index {
   async copyLog() {
     try {
       await pasteboard.getSystemPasteboard().setData(pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN,
-        'RideProbe 0.3\n' + this.logs.join('\n')))
+        'RideProbe 0.4\n' + this.logs.join('\n')))
       this.copyState = '已复制，可粘贴到聊天中'
     } catch { this.copyState = '请长按日志复制' }
   }
@@ -193,7 +293,7 @@ struct Index {
     return false
   }
   async scan() {
-    if (!await this.permit()) return
+    if (!await this.permit() || this.selected !== 'scan') return
     this.stop()
     this.devices = []
     try {
@@ -235,7 +335,7 @@ struct Index {
   async connect(id: string, name: string) {
     if (!await this.permit()) return
     if (this.links.has(id)) {
-      this.status = '设备已在我的设备列表中连接或连接中。'
+      this.go(id)
       return
     }
     this.stop()
@@ -246,6 +346,7 @@ struct Index {
       this.units.push(new Unit(id, name))
     }
     let u = this.units[index]
+    this.go(id)
     if (name) u.name = name
     u.status = '正在连接…'
     u.busy = true
@@ -375,61 +476,111 @@ struct Index {
       if (this.links.get(u.id) === link) u.busy = false
     }
   }
+  go(id: string) {
+    this.stop()
+    this.previous = id === 'logs' ? this.selected : ''
+    this.selected = id
+    this.scroller.scrollTo({ xOffset: 0, yOffset: 0 })
+  }
+  onBackPress(): boolean {
+    if (!this.selected) return false
+    this.go(this.previous)
+    return true
+  }
+  pageTitle(): string {
+    if (!this.selected) return '我的设备'
+    if (this.selected === 'scan') return '添加设备'
+    if (this.selected === 'logs') return '连接日志'
+    let u = this.units.find((item: Unit) => item.id === this.selected)
+    if (!u) return '设备详情'
+    let type = family(u.name)
+    return type === 'PES 电变' ? '电变设置' : type === 'C506 SE 码表' ? '码表设置' : '设备详情'
+  }
   build() {
-    Scroll() {
-      Column({ space: 12 }) {
-        Text('骑行助手   /   0.3').fontColor(mint).fontSize(14)
-        Text('我的设备').fontWeight(FontWeight.Bold).fontSize(32).fontColor(Color.White)
-        ForEach(this.units, (u: Unit) => {
-          RideDeviceCard({ unit: u,
-            mark: () => {
-              this.log(u, '手动标记换挡 05=' + u.count05 + ' 06=' + u.count06)
-              this.status = '已标记 ' + new Date().toTimeString().slice(0, 8) + ' · 未发送换挡指令'
-            },
-            connect: () => { this.connect(u.id, u.name) },
-            disconnect: () => { this.close(u, '已主动断开') },
-            refresh: () => {
-              let link = this.links.get(u.id)
-              if (link && !u.busy && u.online) this.read(u, link)
-            },
-            forget: () => {
-              this.units = this.units.filter((x: Unit) => x.id !== u.id)
-              this.save()
+    Column() {
+      Row() {
+        if (this.selected) {
+          Button('‹').height(40).width(40).fontSize(32).backgroundColor(Color.Transparent).fontColor(ink)
+            .accessibilityText('返回').onClick(() => { this.go(this.previous) })
+        }
+        Text(this.pageTitle()).layoutWeight(1).fontSize(this.selected ? 20 : 27)
+          .textAlign(this.selected ? TextAlign.Center : TextAlign.Start).fontWeight(FontWeight.Bold).fontColor(ink)
+        if (!this.selected) {
+          Button('＋').fontSize(24).width(40).height(40).backgroundColor(blue).accessibilityText('添加设备')
+            .onClick(() => { this.go('scan'); this.scan() })
+        } else {
+          Blank().width(40)
+        }
+      }.width('100%').padding({ top: 48, left: 18, right: 18, bottom: 14 })
+      Scroll(this.scroller) {
+        Column({ space: 14 }) {
+          if (!this.selected) {
+            if (!this.units.length) {
+              Column({ space: 14 }) {
+                Row() {
+                  Image($r('app.media.meter')).width(104).height(128)
+                  Image($r('app.media.shift')).width(104).height(128)
+                }
+                Text('连接你的骑行设备').fontSize(21).fontColor(ink).fontWeight(FontWeight.Bold)
+                Text('唤醒码表、电变或传感器，开启手机蓝牙。').fontColor(muted).fontSize(14)
+              }.padding(24).width('100%').backgroundColor('#CCFFFFFF').borderRadius(22)
             }
-          })
-        }, (u: Unit) => u.id)
-        Text(this.status).fontColor(muted).fontSize(15)
-        Button(this.scanning ? '停止扫描' : '扫描附近设备').width('100%').backgroundColor(mint).fontColor('#10312F')
-          .onClick(() => {
-            if (this.scanning) {
-              this.stop()
-              this.status = '已停止扫描'
-            } else this.scan()
-          })
-        Row({ space: 12 }) {
-          Button(this.showLog ? '收起日志' : '查看日志').backgroundColor('#23504B')
-            .onClick(() => { this.showLog = !this.showLog })
-          Button('复制脱敏日志').backgroundColor('#23504B').enabled(this.logs.length > 0)
-            .onClick(() => { this.copyLog() })
-        }
-        if (this.copyState) { Text(this.copyState).fontColor(mint) }
-        if (this.showLog) {
-          Text(this.logs.join('\n') || '尚无记录').fontColor(muted).fontSize(13).copyOption(CopyOptions.LocalDevice)
-        }
-        if (this.devices.length > 0) {
-          Text('附近设备').fontColor(Color.White).fontSize(19)
-        }
-        ForEach(this.devices, (item: ble.ScanResult) => {
-          Row({ space: 8 }) {
-            Column({ space: 4 }) {
-              Text(item.deviceName || '未命名设备').fontColor(Color.White).fontSize(16)
-              Text('尾号 ' + item.deviceId.slice(-5)).fontColor(muted).fontSize(13)
-            }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-            Text(item.rssi + ' dBm').fontColor(muted).fontSize(13)
-          }.width('100%').padding(16).backgroundColor('#163C38').borderRadius(16)
-          .onClick(() => { this.connect(item.deviceId, item.deviceName) })
-        }, (item: ble.ScanResult) => item.deviceId + item.deviceName + item.rssi)
-      }.padding({ top: 56, left: 20, right: 20, bottom: 42 }).alignItems(HorizontalAlign.Start).width('100%')
-    }.align(Alignment.Top).height('100%').backgroundColor('#0B2928')
+            ForEach(this.units, (u: Unit) => {
+              DeviceSummary({ unit: u, open: () => { this.go(u.id) } })
+            }, (u: Unit) => u.id)
+            Button('＋  添加设备').backgroundColor(Color.White).fontColor(blue).height(54).width('100%')
+              .onClick(() => { this.go('scan'); this.scan() })
+            Button('查看连接日志  ›').fontSize(15).backgroundColor(Color.Transparent).fontColor(muted)
+              .onClick(() => { this.go('logs') })
+            Text('RideProbe   /   0.4.0').fontSize(12).fontColor(muted)
+          } else if (this.selected === 'logs') {
+            Button('复制脱敏日志').backgroundColor(blue).enabled(this.logs.length > 0)
+              .onClick(() => { this.copyLog() })
+            if (this.copyState) { Text(this.copyState).fontColor(blue) }
+            Text(this.logs.join('\n') || '尚无记录').fontColor(ink).fontSize(13).lineHeight(21)
+              .width('100%').padding(16).backgroundColor(Color.White).borderRadius(18).copyOption(CopyOptions.LocalDevice)
+          } else if (this.selected === 'scan') {
+            Text(this.status).fontSize(15).fontColor(muted)
+            Button(this.scanning ? '停止扫描' : '重新扫描').width('100%').backgroundColor(blue)
+              .onClick(() => {
+                if (this.scanning) { this.stop(); this.status = '已停止扫描' }
+                else this.scan()
+              })
+            ForEach(this.devices, (item: ble.ScanResult) => {
+              Row({ space: 10 }) {
+                Image(picture(item.deviceName)).width(40).height(46)
+                Column({ space: 5 }) {
+                  Text(item.deviceName || '未命名设备').fontColor(ink).fontSize(16)
+                  Text('尾号 ' + item.deviceId.slice(-5)).fontColor(muted).fontSize(13)
+                }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+                Text(item.rssi + ' dBm  ›').fontColor(blue).fontSize(13)
+              }.width('100%').padding(16).backgroundColor(Color.White).borderRadius(16)
+              .onClick(() => { this.connect(item.deviceId, item.deviceName) })
+            }, (item: ble.ScanResult) => item.deviceId + item.deviceName + item.rssi)
+          } else {
+            ForEach(this.units, (u: Unit) => {
+              if (u.id === this.selected) {
+                RideDeviceCard({ unit: u,
+                  mark: () => { this.log(u, '手动标记换挡 05=' + u.count05 + ' 06=' + u.count06) },
+                  connect: () => { this.connect(u.id, u.name) },
+                  disconnect: () => { this.close(u, '已主动断开') },
+                  refresh: () => {
+                    let link = this.links.get(u.id)
+                    if (link && !u.busy && u.online) this.read(u, link)
+                  },
+                  forget: () => {
+                    this.go('')
+                    this.units = this.units.filter((x: Unit) => x.id !== u.id)
+                    this.save()
+                  }
+                })
+              }
+            }, (u: Unit) => u.id)
+            Button('查看连接日志  ›').backgroundColor(Color.White).fontColor(blue)
+              .onClick(() => { this.go('logs') })
+          }
+        }.padding({ top: 8, left: 16, right: 16, bottom: 48 }).width('100%')
+      }.layoutWeight(1).align(Alignment.Top).width('100%')
+    }.width('100%').height('100%').linearGradient({ angle: 180, colors: [['#DDF1FF', 0], ['#EDF9FB', 0.24], ['#F4F6FA', 0.46]] })
   }
 }
