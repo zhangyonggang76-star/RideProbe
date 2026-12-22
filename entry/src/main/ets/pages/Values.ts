@@ -1,3 +1,22 @@
+export function channel(service: string, key: string): string {
+  if (service === '180F' && key === '2A19') return '电量'
+  const tail = '-0A4D-11E9-AB14-D663BD873D93'
+  if (service !== '8CE5CC01' + tail) return ''
+  for (let code of ['04', '05', '06']) {
+    if (key === '8CE5CC' + code + tail) return code
+  }
+  return ''
+}
+
+export function preview(buffer: ArrayBuffer): string {
+  let bytes = new Uint8Array(buffer)
+  let parts: string[] = []
+  for (let i = 0; i < Math.min(24, bytes.length); i++) {
+    parts.push(bytes[i].toString(16).padStart(2, '0').toUpperCase())
+  }
+  return bytes.length + ' B  ' + parts.join(' ') + (bytes.length > 24 ? ' …' : '')
+}
+
 export function family(name: string): string {
   if (/^C506SE(_|$)/i.test(name)) return 'C506 SE 码表'
   if (/^PES1(_|$)/i.test(name)) return 'PES 电变'

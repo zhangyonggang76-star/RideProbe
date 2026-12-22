@@ -2,7 +2,7 @@ import { ble, constant } from '@kit.ConnectivityKit'
 import { abilityAccessCtrl, common } from '@kit.AbilityKit'
 import { preferences } from '@kit.ArkData'
 import { pasteboard } from '@kit.BasicServicesKit'
-import { shortId, family, decode, allowed } from './Values'
+import { shortId, family, decode, allowed, channel, preview } from './Values'
 
 const mint = '#9DECC0'
 const muted = '#ACCCC5'
@@ -18,6 +18,11 @@ class Unit {
   battery: string = '—'
   info: string = ''
   details: string = ''
+  subscriptions: string = ''
+  data04: string = ''
+  events: string = ''
+  count05: number = 0
+  count06: number = 0
   constructor(id: string, name: string) {
     this.id = id
     this.name = name
@@ -26,6 +31,7 @@ class Unit {
 
 class Link {
   client: ble.GattClientDevice
+  subscribed: Set<string> = new Set()
   timer: number = -1
   constructor(client: ble.GattClientDevice) { this.client = client }
 }
@@ -46,6 +52,8 @@ function flags(p?: ble.GattProperties): string {
 struct RideDeviceCard {
   @ObjectLink unit: Unit
   @State expanded: boolean = false
+  @State raw: boolean = false
+  mark: () => void = () => {}
   connect: () => void = () => {}
   disconnect: () => void = () => {}
   forget: () => void = () => {}
@@ -63,6 +71,22 @@ struct RideDeviceCard {
         }
       }.width('100%')
       Text(this.unit.status).fontSize(14).fontColor(this.unit.online ? mint : muted)
+      if (this.unit.online && this.unit.subscriptions) {
+        Text(this.unit.subscriptions).fontColor(muted).fontSize(13)
+        if (this.unit.data04 || this.unit.subscriptions.includes('05') || this.unit.subscriptions.includes('06')) {
+          Column({ space: 8 }) {
+            Text('通知次数     05   ' + this.unit.count05 + '       06   ' + this.unit.count06).fontColor(mint)
+            Row({ space: 8 }) {
+              Button('标记换挡').onClick(this.mark).backgroundColor('#23695A')
+              Button(this.raw ? '隐藏数据' : '本机预览').onClick(() => { this.raw = !this.raw }).backgroundColor('#315551')
+            }
+            if (this.raw) {
+              Text('原始数据可能含设备标识，请勿分享截图').fontSize(12).fontColor('#F2D28C')
+              Text(this.unit.data04 + '\n' + (this.unit.events || '尚未收到厂商通知')).fontSize(13).fontColor(muted)
+            }
+          }.padding(12).backgroundColor('#0B2928').width('100%').borderRadius(14).alignItems(HorizontalAlign.Start)
+        }
+      }
       if (this.unit.info) {
         Text(this.unit.info).fontColor(Color.White).fontSize(14).lineHeight(22)
       }
@@ -134,7 +158,7 @@ struct Index {
   async copyLog() {
     try {
       await pasteboard.getSystemPasteboard().setData(pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN,
-        'RideProbe 0.2\n' + this.logs.join('\n')))
+        'RideProbe 0.3\n' + this.logs.join('\n')))
       this.copyState = '已复制，可粘贴到聊天中'
     } catch { this.copyState = '请长按日志复制' }
   }
@@ -192,10 +216,16 @@ struct Index {
       this.links.delete(u.id)
       clearTimeout(link.timer)
       try { link.client.off('BLEConnectionStateChange') } catch {}
+      try { link.client.off('BLECharacteristicChange') } catch {}
       try { link.client.disconnect() } catch {}
       try { link.client.close() } catch {}
     }
     u.online = false
+    u.subscriptions = ''
+    u.data04 = ''
+    u.events = ''
+    u.count05 = 0
+    u.count06 = 0
     u.busy = false
     u.status = reason
     u.battery = '—'
@@ -223,6 +253,21 @@ struct Index {
     try {
       let link = new Link(ble.createGattClientDevice(id))
       this.links.set(id, link)
+      link.client.on('BLECharacteristicChange', (ch: ble.BLECharacteristic) => {
+        if (this.links.get(id) !== link || !u.online) return
+        let code = channel(shortId(ch.serviceUuid), shortId(ch.characteristicUuid))
+        if (code === '电量') {
+          let value = decode('2A19', ch.characteristicValue)
+          if (value) u.battery = value
+          this.log(u, value ? '收到电量通知' : '电量通知无效')
+        } else if (code === '05' || code === '06') {
+          if (code === '05') u.count05++
+          else u.count06++
+          let line = new Date().toTimeString().slice(0, 8) + '  ' + code + '  ' + preview(ch.characteristicValue)
+          u.events = [line].concat(u.events ? u.events.split('\n') : []).slice(0, 6).join('\n')
+          this.log(u, code + ' 通知 ' + ch.characteristicValue.byteLength + ' B')
+        }
+      })
       link.client.on('BLEConnectionStateChange', (s: ble.BLEConnectionChangeState) => {
         if (this.links.get(id) !== link) return
         if (s.state === constant.ProfileConnectionState.STATE_CONNECTED && !u.online) {
@@ -256,6 +301,7 @@ struct Index {
       let lines: string[] = []
       let info: string[] = []
       let queue: ble.BLECharacteristic[] = []
+      let notify: ble.BLECharacteristic[] = []
       for (let service of services) {
         let sid = shortId(service.serviceUuid)
         lines.push('服务  ' + sid)
@@ -264,6 +310,9 @@ struct Index {
           let props = flags(ch.properties)
           lines.push(key + ' · ' + props)
           if (allowed(sid, key) && ch.properties?.read !== false) queue.push(ch)
+          let code = channel(sid, key)
+          if (code === '04' && ch.properties?.read) queue.push(ch)
+          if (code && code !== '04' && ch.properties?.notify) notify.push(ch)
           if (sid === '8CE5CC01-0A4D-11E9-AB14-D663BD873D93' && /^8CE5CC0[456]-/.test(key)) {
             this.log(u, key.slice(0, 8) + ' ' + props)
           }
@@ -272,11 +321,17 @@ struct Index {
       u.details = lines.join('\n')
       this.log(u, services.length + ' 项服务')
       let failed = 0
+      u.data04 = ''
       for (let ch of queue) {
         let key = shortId(ch.characteristicUuid)
         try {
           let result = await link.client.readCharacteristicValue(ch)
           if (this.links.get(u.id) !== link) return
+          if (channel(shortId(ch.serviceUuid), key) === '04') {
+            u.data04 = '04  ' + preview(result.characteristicValue)
+            this.log(u, '04 读取 ' + result.characteristicValue.byteLength + ' B')
+            continue
+          }
           let value = decode(key, result.characteristicValue)
           if (!value) {
             failed++
@@ -293,6 +348,23 @@ struct Index {
         }
       }
       u.info = info.join('\n')
+      let states: string[] = []
+      for (let ch of notify) {
+        let code = channel(shortId(ch.serviceUuid), shortId(ch.characteristicUuid))
+        if (!link.subscribed.has(code)) {
+          try {
+            await link.client.setCharacteristicChangeNotification(ch, true)
+            if (this.links.get(u.id) !== link) return
+            link.subscribed.add(code)
+            this.log(u, code + ' 订阅成功')
+          } catch {
+            if (this.links.get(u.id) !== link) return
+            this.log(u, code + ' 订阅失败')
+          }
+        }
+        states.push(code + (link.subscribed.has(code) ? ' 已订阅' : ' 失败'))
+      }
+      u.subscriptions = states.join('  ·  ') || '无可订阅通道'
       u.status = '已连接 · ' + services.length + ' 项服务' + (failed ? ' · ' + failed + ' 项读取失败' : '')
     } catch {
       if (this.links.get(u.id) !== link) return
@@ -306,10 +378,14 @@ struct Index {
   build() {
     Scroll() {
       Column({ space: 12 }) {
-        Text('骑行助手   /   0.2').fontColor(mint).fontSize(14)
+        Text('骑行助手   /   0.3').fontColor(mint).fontSize(14)
         Text('我的设备').fontWeight(FontWeight.Bold).fontSize(32).fontColor(Color.White)
         ForEach(this.units, (u: Unit) => {
           RideDeviceCard({ unit: u,
+            mark: () => {
+              this.log(u, '手动标记换挡 05=' + u.count05 + ' 06=' + u.count06)
+              this.status = '已标记 ' + new Date().toTimeString().slice(0, 8) + ' · 未发送换挡指令'
+            },
             connect: () => { this.connect(u.id, u.name) },
             disconnect: () => { this.close(u, '已主动断开') },
             refresh: () => {
