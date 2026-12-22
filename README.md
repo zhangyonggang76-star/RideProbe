@@ -115,3 +115,9 @@ Mate 80 Pro 上的 v0.2 已分别连接两台设备，各发现 5 项 GATT 服�
 - [应用启动](entry/src/main/ets/EntryAbility.ets)
 - [权限声明](entry/src/main/module.json5)
 - [构建配置](build-profile.json5)
+
+## 构建后发布
+
+本项目维护者在自己的工作副本中使用 git config --local rideprobe.autoPublish true 开启自动发布。其他副本默认关闭。仅在维护者的 main 分支使用，先更新 AppScope/app.json5 的 versionName 和 versionCode、补充版本说明并提交源码，再运行 build.cmd。构建成功后会校验工作区、HAP、GitHub 账号与目标仓库，推送源码，上传未签名 HAP 并校验 SHA-256，再公开预发布版。已有公开版本不会被覆盖。需要本机已登录 Git Credential Manager。
+
+仅本地构建可使用 build.cmd --local。DevEco Studio 的普通运行按钮不触发发布。关闭自动发布使用 git config --local rideprobe.autoPublish false。中途网络失败可在相同提交重试，若附件校验冲突请先检查 GitHub 草稿。
