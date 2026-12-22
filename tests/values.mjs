@@ -1,0 +1,20 @@
+import assert from 'node:assert/strict'
+import { shortId, family, decode, allowed } from '../entry/src/main/ets/pages/Values.ts'
+const buf = (...bytes) => new Uint8Array(bytes).buffer
+assert.equal(family('PES1_12345'), 'PES 电变')
+assert.equal(family('C506SE_12345'), 'C506 SE 码表')
+assert.equal(family('secret'), '蓝牙设备')
+assert.equal(shortId('00002a19-0000-1000-8000-00805f9b34fb'), '2A19')
+assert.equal(shortId('00002a19-0000-1000-8000-00805f9b34fc').length, 36)
+assert(allowed('180F','2A19'))
+assert(allowed('180A','2A26'))
+assert(!allowed('180A','2A25'))
+assert(!allowed('180A','2A19'))
+assert(!allowed('8CE5CC01','2A19'))
+assert.equal(decode('2A19',buf(0)), '0%')
+assert.equal(decode('2A19',buf(100)), '100%')
+for (const b of [buf(),buf(255),buf(101),buf(2,0)]) assert.equal(decode('2A19',b), '')
+assert.equal(decode('2A26',new TextEncoder().encode('版本1.2\0test').buffer), '固件   版本1.2')
+assert.equal(decode('2A26',buf(255)), '')
+assert.equal(decode('2A25',buf(65)), '')
+console.log('19 checks passed')
