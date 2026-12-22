@@ -1,1 +1,16 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="380" height="180" viewBox="0 0 380 180"><path fill="white" opacity=".11" d="M0 124L66 95 98 105 206 61 235 72 302 26 356 57 380 50V180H0Z"/><path fill="white" opacity=".12" d="M0 158L166 90 206 102 288 67 327 84 380 53V180H0Z"/><path fill="none" stroke="white" opacity=".22" stroke-width="2" d="M360 180Q208 155 322 121T307 89Q267 80 331 68"/><circle cx="331" cy="68" r="5" stroke="white" stroke-width="2" opacity=".6" fill="none"/></svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="440" viewBox="0 0 720 440">
+<defs>
+<linearGradient id="sky" x1="0%" y1="0%" x2="0%" y2="100%"><stop stop-color="#293c58"/><stop offset=".31" stop-color="#b0c7dc"/><stop offset=".46" stop-color="#fad9b3"/><stop offset=".73" stop-color="#17212d"/><stop offset="1" stop-color="#101217"/></linearGradient>
+<linearGradient id="slope" x1="0%" y1="0%" x2="0%" y2="100%"><stop stop-color="#475e79"/><stop offset="1" stop-color="#101217"/></linearGradient>
+<linearGradient id="path" x1="0%" y1="0%" x2="0%" y2="100%"><stop stop-color="#ffdaa6"/><stop offset=".63" stop-color="#cc9251"/><stop offset="1" stop-color="#101217"/></linearGradient>
+</defs>
+<rect width="720" height="440" fill="url(#sky)"/>
+<circle cx="532" cy="117" r="48" fill="#ffead0"/>
+<path fill="#7f90a8" d="M0 127L128 70 221 126 259 114 312 150 361 124 420 144 457 122 510 154 569 101 616 118 720 62V276H0Z"/>
+<path fill="#b0baca" d="M191 110L128 70 70 96 117 86 106 104 137 92ZM509 154L569 101 616 118 560 114 572 119Z"/>
+<path fill="url(#slope)" d="M0 79L97 126 179 146 231 169 368 188 469 171 607 161 720 90V440H0Z"/>
+<path fill="#273444" d="M0 137L124 161 208 192 340 203 456 186 502 195 591 184 720 137V395H0Z"/>
+<path fill="#101217" d="M0 174Q142 223 245 221T491 206Q616 197 720 155V440H0Z"/>
+<path fill="url(#path)" d="M475 191C689 202 253 224 550 238S605 292 424 361L485 371C718 278 686 238 555 232S591 210 545 196Q529 191 475 191Z"/>
+<path fill="none" stroke="#ffffff" opacity=".48" stroke-width="2" d="M482 193C632 205 300 216 550 235S627 297 510 338"/>
+</svg>

@@ -109,10 +109,10 @@ export function fromGpx(xml: string): Ride {
 }
 
 export class Palette {
-  ink: string = '#18283F'
-  muted: string = '#586B81'
+  ink: string = '#16171B'
+  muted: string = '#666970'
   card: string = '#FFFFFF'
-  bg: string = '#F2F5FA'
+  bg: string = '#F2F3F5'
   tint: string = '#E8F2FF'
   blue: string = '#176AE7'
   soft: string = '#EAF2FF'
@@ -120,7 +120,7 @@ export class Palette {
   constructor(dark: boolean, accent: number) {
     this.dark = dark
     this.blue = (dark ? ['#74ACFF','#40D6BF','#B29DFF','#FF986B','#FF84A6'] :
-      ['#1467DD','#007D71','#7552D5','#C14F18','#C33668'])[accent]
+      ['#0958F5','#007D71','#7552D5','#C14F18','#C33668'])[accent]
     if (dark) {
       this.ink = '#EFF5FF'
       this.muted = '#A6B6CB'
@@ -144,4 +144,88 @@ export class Week {
       this.peak = Math.max(this.values[n],this.peak)
     }
   }
+}
+
+class FitLayout {
+  message: number = 0
+  little: boolean = true
+  length: number = 0
+  offsets: Map<number,number> = new Map()
+  sizes: Map<number,number> = new Map()
+}
+
+function fitNumber(view: DataView, start: number, layout: FitLayout, key: number): number {
+  let offset = layout.offsets.get(key)
+  if (offset === undefined) return 0
+  let pos = start + offset
+  switch(layout.sizes.get(key)) {
+    case 1: return view.getUint8(pos)===255 ? 0 : view.getUint8(pos)
+    case 2: return view.getUint16(pos,layout.little)===65535 ? 0 : view.getUint16(pos,layout.little)
+    case 4: return view.getUint32(pos,layout.little)===4294967295 ? 0 : view.getUint32(pos,layout.little)
+    default: return 0
+  }
+}
+
+// Read only FIT Session summaries. Skip unknown records using their definition lengths.
+export function fromFit(data: ArrayBuffer): Ride {
+  let v=new DataView(data)
+  if (data.byteLength<14 || v.getUint32(8)!==0x2e464954) throw new Error('FIT header')
+  let i=v.getUint8(0)
+  let end=i+v.getUint32(4,true)
+  if (i<12 || end+2>data.byteLength) throw new Error('FIT length')
+  let crc=0
+  for (let j=0;j<end+2;j++) {
+    crc^=v.getUint8(j)
+    for (let b=0;b<8;b++) crc=(crc&1)!==0 ? (crc>>>1)^0xa001 : crc>>>1
+  }
+  if (crc!==0) throw new Error('FIT checksum')
+  let layouts=new Map<number,FitLayout>()
+  let timestamp=0
+  let distance=0
+  let durationMs=0
+  let ascent=0
+  while (i<end) {
+    let tag=v.getUint8(i++)
+    let compressed=(tag&128)!==0
+    let id=compressed ? (tag>>5)&3 : tag&15
+    if (!compressed && (tag&64)!==0) {
+      let def=new FitLayout()
+      i++
+      def.little=v.getUint8(i++)===0
+      def.message=v.getUint16(i,def.little)
+      i+=2
+      let fields=v.getUint8(i++)
+      for (let k=0;k<fields;k++) {
+        let key=v.getUint8(i)
+        let length=v.getUint8(i+1)
+        def.offsets.set(key,def.length)
+        def.sizes.set(key,length)
+        def.length+=length
+        i+=3
+      }
+      if ((tag&32)!==0) {
+        let dev=v.getUint8(i++)
+        for (let k=0;k<dev;k++) {
+          def.length+=v.getUint8(i+1)
+          i+=3
+        }
+      }
+      layouts.set(id,def)
+    } else {
+      let def=layouts.get(id)
+      if (!def || i+def.length>end) throw new Error('Incomplete record')
+      if (def.message===18 && fitNumber(v,i,def,5)===2) {
+        let start=fitNumber(v,i,def,2)
+        if (start>0 && (!timestamp || start<timestamp)) timestamp=start
+        distance+=fitNumber(v,i,def,9)
+        durationMs+=fitNumber(v,i,def,8) || fitNumber(v,i,def,7)
+        ascent+=fitNumber(v,i,def,22)
+      }
+      i+=def.length
+    }
+  }
+  if (i!==end || !timestamp || !distance || !durationMs) throw new Error('Missing cycling session')
+  return {id:String(Date.now()),date:day(new Date((timestamp+631065600)*1000)),title:'FIT 骑行',
+    km:Number((distance/100000).toFixed(3)),minutes:Number((durationMs/60000).toFixed(3)),climb:ascent,
+    note:'FIT 骑行摘要 · 优先使用计时时长，缺失爬升时记为 0。'}
 }

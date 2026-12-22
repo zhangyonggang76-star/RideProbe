@@ -1,7 +1,7 @@
 {
   "module": {
     "name": "entry",
-    "type": "entry",
+    "type": "entry", "metadata":[{"name":"ohos.arkui.UIMaterial.state","value":"enable"}],
     "mainElement": "EntryAbility",
     "deviceTypes": [
       "phone"
@@ -26,7 +26,7 @@
         ]
       }
     ],
-    "requestPermissions": [
+    "requestPermissions": [{"name":"ohos.permission.INTERNET"},
       {
         "name": "ohos.permission.ACCESS_BLUETOOTH",
         "reason": "$string:reason",
@@ -40,4 +40,3 @@
     ]
   }
 }
-
