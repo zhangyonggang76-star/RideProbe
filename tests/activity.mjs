@@ -52,3 +52,15 @@ const list=[{...r,date:'2026-10-25'},{...r,date:'2026-10-27'},{...r,date:'2026-0
 assert.deepEqual([0,1,2,3,0].map(p=>filterPeriod(list,p,now).length),[4,1,2,3,4])
 assert.equal(new Stats(filterPeriod(list,1,now)).km,36.569)
 console.log('FIT details, GPS projection, zero vs missing values, lap, graphs and period filters passed')
+
+import {planSamples} from '../entry/src/main/ets/pages/Plot.ts'
+const draft=planSamples(['36.1000000,120.5000000','36.1010000,120.5010000'],true)
+assert.equal(draft[0][0],36.101)
+const plan=new MapFrame(draft,340,260)
+const view=plan.move(0,0,1)
+assert(Math.abs(view.lat-36.1005)<0.00001)
+assert.equal(view.zoom,Math.min(18,plan.zoom+1))
+assert(plan.move(20,0,0).lon<view.lon)
+assert(new MapFrame([],340,260).tiles.length>0)
+assert.equal(new MapFrame([draft[0]],340,260).points.length,1)
+console.log('Map view, draft points, direction and zoom passed')

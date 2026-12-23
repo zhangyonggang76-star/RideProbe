@@ -1,5 +1,5 @@
 import { TrackMap, SparkLine } from './RidePlot'
-import { series } from './Plot'
+import { series, planSamples } from './Plot'
 import { materialStyle, dropTab } from './Navigation'
 import { Onelap } from './Onelap'
 import { summary, routePoints, routeXml } from './Cloud'
@@ -233,6 +233,8 @@ struct Index {
   @State loginName: string = ''
   @State secret: string = ''
   @State planSize: number = 0
+  @State planRevision:number=0
+  @State mapKey:number=0
   @State reversePlan: boolean = false
   @State adjustNote: string = ''
   @State adjusted: string = ''
@@ -366,7 +368,7 @@ struct Index {
     Column({space:14}) {
       Text(this.logged?'顽鹿账号已登录':'顽鹿运动 · 实验性接入').fontSize(18).fontWeight(FontWeight.Bold).fontColor(this.tone.ink).width('100%')
       if (!this.logged) {
-        this.hint('仅使用自己的账号。此功能使用非官方适配的顽鹿网页接口。点击登录会通过 HTTPS 向 www.onelap.cn 发送账号及密码摘要。登录返回的昵称、身高和体重将更新本机资料。会话令牌仅保存在内存中。登录后自动同步最近一页骑行摘要到本机。')
+        this.hint('仅使用自己的账号。此功能使用非官方适配的顽鹿网页接口。点击登录会通过 HTTPS 向 www.onelap.cn 发送账号及密码摘要。登录返回的昵称、身高和体重将更新本机资料。会话令牌和登录 Cookie 仅保存在内存中。登录后自动同步最近一页骑行摘要到本机。')
         TextInput({text:this.loginName,placeholder:'顽鹿账号'}).fontColor(this.tone.ink).backgroundColor(this.tone.bg)
           .height(48).maxLength(160).onChange((v:string)=>{this.loginName=v})
         TextInput({text:this.secret,placeholder:'顽鹿密码'}).type(InputType.Password).enableAutoFill(false).showPasswordIcon(true)
@@ -387,6 +389,29 @@ struct Index {
         Text(this.syncText).fontSize(14).lineHeight(22).fontColor(this.tone.ink).width('100%')
       }
     }.padding(18).backgroundColor(this.tone.card).borderRadius(22)
+  }
+  async fetchRideTrack() {
+    if(this.syncing || !this.logged || !this.current.id.startsWith('ol_')) return
+    let id=this.current.id
+    this.syncing=true
+    try {
+      let data=await this.cloud.fit(id.slice(3))
+      if(!this.active || this.current.id!==id || this.selected!=='ride' || !this.logged) return
+      if(data.byteLength>8388608) throw new Error()
+      let detail=fromFit(data).detail
+      if(!detail) throw new Error()
+      this.storeDetail(id,detail)
+      this.detail=detail
+      this.section=0
+      this.scroller.scrollTo({xOffset:0,yOffset:0})
+      if(!this.hasMap()) this.notice('已保存骑行详情','该文件没有可绘制的 GPS 轨迹。')
+    } catch {
+      if(this.active && this.current.id===id && this.selected==='ride') {
+        let reason=this.cloud.diagnostic || '请检查云端是否提供有效的骑行 FIT 文件，也可以从本地补充。'
+        if(this.cloud.expired) this.signOut()
+        this.notice('未能读取轨迹',reason)
+      }
+    } finally { this.syncing=false }
   }
   async exportFit() {
     if (this.syncing || !this.logged || !this.current.id.startsWith('ol_')) return
@@ -420,6 +445,7 @@ struct Index {
         let buf=new ArrayBuffer(n)
         if ((await fs.read(f.fd,buf))!==n) throw new Error()
         let pts=routePoints(util.TextDecoder.create('utf-8').decodeToString(new Uint8Array(buf)))
+        this.mapKey++
         this.points=pts
         this.planSize=pts.length
         this.reversePlan=false
@@ -428,7 +454,7 @@ struct Index {
     finally { this.loading=false }
   }
   async savePlan() {
-    if (!this.points.length || this.loading) return
+    if (this.points.length<2 || this.loading) return
     this.loading=true
     try {
       let ctx=this.getUIContext().getHostContext() as common.UIAbilityContext
@@ -443,21 +469,66 @@ struct Index {
     } catch {this.routeHint='导出未完成，请检查文件位置。'}
     finally {this.loading=false}
   }
+  updatePlan() {
+    this.planSize=this.points.length
+    this.planRevision++
+    this.routeHint=''
+  }
+  useRideTrack() {
+    let pts:string[]=[]
+    for (let p of this.detail.samples) {
+      if(Math.abs(p[0])<=85.05 && Math.abs(p[1])<=180) pts.push(p[0].toFixed(7)+','+p[1].toFixed(7))
+    }
+    if(pts.length<2) return
+    this.points=pts
+    this.reversePlan=false
+    this.updatePlan()
+    this.mapKey++
+    this.go('plan')
+  }
   @Builder
   planView() {
-    Column({space:14}) {
-      this.heading('C506 SE 路线准备')
-      this.hint('选择一条 GPX 轨迹或路线，无需时间戳。仅在本次运行中暂存坐标。')
-      Button('选择 GPX 文件').width('100%').backgroundColor(this.themeColor()).enabled(!this.loading).onClick(()=>{this.openPlan()})
-      if (this.planSize>0) {
-        this.heading(this.planSize+' 个路线点')
-        this.choices(['正向','原路返回'],this.reversePlan?1:0,(n:number)=>{this.reversePlan=n===1})
-        this.hint('导出单段坐标轨迹，不保留时间、海拔和提示点。请在顽鹿中核对路线后再下发。')
-        Button('导出路线 GPX').backgroundColor(this.themeColor()).width('100%').enabled(!this.loading).onClick(()=>{this.savePlan()})
-      }
-      if (this.routeHint) {this.hint(this.routeHint)}
-    }.padding(18).backgroundColor(this.tone.card).borderRadius(20)
-    this.hint('当前未接入码表直接下发协议。若顽鹿无法连接设备，请先在本应用断开码表。')
+    this.heading('路线制作')
+    this.hint('加载底图后拖动地图，用加减号缩放。将十字准星移到目标位置，按顺序添加路线点。也可以导入 GPX。')
+    ForEach([this.mapKey],(key:number)=>{
+      TrackMap({editing:true,revision:this.planRevision,readPlan:()=>planSamples(this.points,this.reversePlan),
+        addPoint:(p:string)=>{
+          if(this.points.length>=80000 || this.loading) return
+          if(this.reversePlan) this.points.reverse()
+          this.reversePlan=false
+          if(this.points[this.points.length-1]!==p) this.points.push(p)
+          this.updatePlan()
+        }})
+    },(key:number)=>String(key))
+    Column({space:12}) {
+      Text(this.planSize+' 个路线点  ·  绿起红终').fontColor(this.tone.ink).width('100%')
+      Row({space:6}) {
+        Button('撤销末点').fontSize(14).layoutWeight(1).enabled(this.planSize>0 && !this.loading).onClick(()=>{
+          if(this.reversePlan) this.points.shift()
+          else this.points.pop()
+          this.updatePlan()
+        })
+        Button('反向').fontSize(14).layoutWeight(1).enabled(this.planSize>1 && !this.loading).onClick(()=>{
+          this.reversePlan=!this.reversePlan
+          this.updatePlan()
+        })
+        Button('清空').fontSize(14).layoutWeight(1).enabled(this.planSize>0 && !this.loading).onClick(()=>{
+          this.getUIContext().showAlertDialog({title:'清空当前路线？',message:'请先导出需要保留的路线。',
+            primaryButton:{value:'取消',action:()=>{}},secondaryButton:{value:'清空',action:()=>{
+              this.points=[];this.reversePlan=false;this.updatePlan()
+            }}})
+        })
+      }.width('100%')
+      Button('导入 GPX').width('100%').backgroundColor(this.tone.soft).fontColor(this.tone.blue).enabled(!this.loading)
+        .onClick(()=>{
+          if(!this.planSize) { this.openPlan(); return }
+          this.getUIContext().showAlertDialog({title:'导入并替换当前路线？',message:'请先导出需要保留的路线。',
+            primaryButton:{value:'取消',action:()=>{}},secondaryButton:{value:'继续',action:()=>{this.openPlan()}}})
+        })
+      Button('导出路线 GPX').backgroundColor(this.themeColor()).width('100%').enabled(this.planSize>1 && !this.loading).onClick(()=>{this.savePlan()})
+      if (this.routeHint) {Text(this.routeHint).fontColor(this.tone.muted).fontSize(14)}
+    }.padding(14).backgroundColor(this.tone.card).borderRadius(20)
+    this.hint('路线仅在本次运行中保留。相邻点直线相连，不自动沿路规划。导出为单段坐标轨迹，不保留时间、海拔或提示点。请核对通行条件，再通过顽鹿运动导入并发送至 C506 SE。')
   }
   @Builder
   adjustView() {
@@ -1159,6 +1230,12 @@ struct Index {
   overview() {
     if(this.hasMap()) {
       TrackMap({samples:this.detail.samples})
+      Button('用这条轨迹制作路线').width('100%').backgroundColor(this.tone.card).fontColor(this.tone.blue)
+        .onClick(()=>{
+          if(!this.planSize) { this.useRideTrack();return }
+          this.getUIContext().showAlertDialog({title:'替换当前路线？',message:'使用本次骑行的采样轨迹创建新路线。',
+            primaryButton:{value:'取消',action:()=>{}},secondaryButton:{value:'替换',action:()=>{this.useRideTrack()}}})
+        })
       this.hint('速度由慢到快   蓝 · 绿 · 橙 · 红   /   无速度时为蓝色')
     }
     Column({space:17}) {
@@ -1276,6 +1353,11 @@ struct Index {
         .enabled(!this.loading).onClick(()=>{this.pickTrack(true,true)})
     }
     if (this.current.id.startsWith('ol_')) {
+      if(!this.detail.started && this.logged) {
+        Button('从云端加载轨迹与指标').width('100%').backgroundColor(this.themeColor()).enabled(!this.syncing)
+          .onClick(()=>{this.fetchRideTrack()})
+        this.hint('读取这条记录的 FIT，在本机保存采样坐标和运动指标。')
+      }
       Button(this.logged?'导出云端原始 FIT':'登录后导出 FIT').width('100%').fontColor(this.tone.blue)
         .backgroundColor(this.tone.card).enabled(!this.syncing).onClick(()=>{if(this.logged)this.exportFit();else this.go('account')})
       this.hint('导出的原始文件可能包含位置或心率数据。本机编辑和删除不会修改云端记录。')
@@ -1348,7 +1430,7 @@ struct Index {
       this.line('软件设置','',()=>{this.go('settings')})
       this.line('隐私与存储','',()=>{this.go('privacy')})
       this.line('使用帮助','',()=>{this.go('help')})
-      this.line('关于骑行助手','v0.7.1',()=>{this.go('about')})
+      this.line('关于骑行助手','v0.7.2',()=>{this.go('about')})
     }.backgroundColor(this.tone.card).borderRadius(20)
   }
   async exportData() {
@@ -1436,7 +1518,7 @@ struct Index {
       this.hint('蓝牙通知计数不代表档位。换挡标记仅记录时间，不会发送变速指令。')
     } else {
       Image($r('app.media.bike')).width(76).height(76).borderRadius(20)
-      Text('RideProbe  0.7.1').fontSize(22).fontColor(this.tone.ink).fontWeight(FontWeight.Bold)
+      Text('RideProbe  0.7.2').fontSize(22).fontColor(this.tone.ink).fontWeight(FontWeight.Bold)
       this.hint('独立开发的鸿蒙骑行助手，与迈金和顽鹿无官方关联。')
       this.line('使用帮助','',()=>{this.go('help')})
       this.line('隐私与存储','',()=>{this.go('privacy')})

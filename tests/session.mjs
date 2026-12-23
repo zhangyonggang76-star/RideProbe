@@ -119,3 +119,30 @@ try {
 } finally {globalThis.setTimeout=originalTimeout}
 assert.equal(replies.length,0)
 console.log('Array login, first sync, dedup, detail merge, partial save, expiry and timeout passed')
+
+const loginWithRefresh={responseCode:200,header:{'set-cookie':[
+  'shared=sample; Domain=.onelap.cn; Path=/; Secure; HttpOnly',
+  'local=sample; Path=/; Secure',
+  'private=secret; Domain=invalid.example; Path=/',
+  'expired=sample; Domain=onelap.cn; Max-Age=0; Path=/']},
+  result:'{"code":0,"data":[{"token":"initial","refresh_token":"renew"}]}'}
+replies.push(loginWithRefresh,{responseCode:403,result:'{"code":403}'},
+  '{"code":200,"data":{"token":"updated"}}',page([first],false))
+await client.login('fixture','local-test')
+assert.equal((await client.list(1)).length,1)
+const [attempt,renewed,retry]=requests.slice(-3)
+assert.equal(attempt.options.header.Cookie,'shared=sample')
+assert.equal(renewed.url,'https://www.onelap.cn/api/token')
+assert.equal(renewed.options.header.Cookie,'shared=sample; local=sample')
+assert.deepEqual(JSON.parse(renewed.options.extraData),{token:'renew',from:'web',to:'web'})
+assert.equal(retry.options.header.Authorization,'updated')
+const prior=requests.length
+replies.push({responseCode:403,result:'{"code":403,"msg":"风控"}'})
+await assert.rejects(client.list(1),/限制/)
+assert.equal(requests.length,prior+1)
+client.clear()
+replies.push(auth,page([],false))
+await client.login('fixture','local-test')
+await client.list(1)
+assert.equal(requests.at(-1).options.header.Cookie,undefined)
+console.log('Scoped cookies, session refresh, refusal and logout passed')

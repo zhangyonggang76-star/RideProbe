@@ -19,6 +19,7 @@ interface ReplyData extends ProfileData, Activity {
   userInfo?: ProfileData
   user_info?: ProfileData
   token?: string
+  refresh_token?: string
   list?: Activity[]
   total?: number
   count?: number
@@ -39,7 +40,99 @@ interface Reply {
   error?: string
 }
 
+class WebCookie {
+  pair: string = ''
+  domain: string = ''
+  path: string = ''
+  until: number = 0
+}
+
 export class Onelap {
+  private cookies: Map<string,WebCookie> = new Map()
+  private renewal: string = ''
+  private retryAuth: boolean = false
+
+  private remember(res:http.HttpResponse,url:string) {
+    let host=url.split('/')[2]
+    let headers=res.header as Record<string,string|string[]>
+    let raw=headers?.['set-cookie'] || headers?.['Set-Cookie'] || res.cookies || ''
+    let lines=Array.isArray(raw)?raw:[raw as string]
+    for(let line of lines) {
+      for(let part of line.split(/\r?\n|,(?=\s*[\w.-]+=)/)) {
+        let c=new WebCookie()
+        c.domain=host
+        c.path=url.slice(url.indexOf('/',8),url.lastIndexOf('/')) || '/'
+        let cols=part.replace(/^#HttpOnly_/,'').split('\t')
+        if(cols.length===7) {
+          c.domain=cols[0].toLowerCase().replace(/^\./,'')
+          if(cols[1]!=='TRUE' && c.domain!==host) continue
+          c.path=cols[2]
+          c.until=Number(cols[4])*1000
+          c.pair=cols[5]+'='+cols[6]
+        } else {
+          let fields=part.trim().split(';')
+          c.pair=fields[0]
+          for(let field of fields.slice(1)) {
+            let eq=field.indexOf('=')
+            if(eq<0) continue
+            let name=field.slice(0,eq).trim().toLowerCase()
+            let value=field.slice(eq+1).trim()
+            if(name==='domain') c.domain=value.toLowerCase().replace(/^\./,'')
+            if(name==='path' && value.startsWith('/')) c.path=value
+            if(name==='expires') c.until=Date.parse(value)
+            if(name==='max-age') c.until=Date.now()+Number(value)*1000
+          }
+        }
+        if(c.domain!==host && c.domain!=='onelap.cn') continue
+        if(!/^[\w.-]+=[^\s;,\x00-\x1f]*$/.test(c.pair) || c.pair.length>4096 || !Number.isFinite(c.until)) continue
+        let key=c.domain+' '+c.path+' '+c.pair.split('=')[0]
+        if(c.pair.endsWith('=') && c.pair.indexOf('=')===c.pair.length-1 || c.until && c.until<=Date.now()) this.cookies.delete(key)
+        else if(this.cookies.size<48 || this.cookies.has(key)) this.cookies.set(key,c)
+      }
+    }
+  }
+  private headers(url:string,binary:boolean=false):Record<string,string> {
+    let web=url.startsWith('https://www.onelap.cn/api/')
+    if(!web && !url.startsWith('https://otm.onelap.cn/api/otm/')) throw new Error()
+    let h:Record<string,string>={'Accept':binary?'application/octet-stream':'application/json'}
+    if(!web) h['Authorization']=this.session
+    let pairs:string[]=[]
+    let path=url.slice(url.indexOf('/',8))
+    this.cookies.forEach((c:WebCookie)=>{
+      if(c.domain!=='onelap.cn' && c.domain!==url.split('/')[2]) return
+      if(c.until && c.until<=Date.now()) return
+      if(path===c.path || path.startsWith(c.path.endsWith('/')?c.path:c.path+'/')) pairs.push(c.pair)
+    })
+    if(pairs.length) h['Cookie']=pairs.join('; ')
+    return h
+  }
+  private async readCloud(url:string,options:http.HttpRequestOptions):Promise<ReplyData> {
+    let version=this.generation
+    for(let attempt=0;attempt<2;attempt++) {
+      let h=this.headers(url)
+      if(options.method===http.RequestMethod.POST) h['Content-Type']='application/json'
+      options.header=h
+      try {
+        return await this.request(url,options)
+      } catch(err) {
+        if(version!==this.generation || !this.retryAuth || !this.renewal || attempt>0) throw new Error(this.diagnostic)
+        let endpoint='https://www.onelap.cn/api/token'
+        let headers=this.headers(endpoint)
+        headers['Content-Type']='application/json'
+        let fresh=await this.request(endpoint,{method:http.RequestMethod.POST,header:headers,
+          extraData:JSON.stringify({token:this.renewal,from:'web',to:'web'})})
+        if(version!==this.generation) throw new Error()
+        if(typeof fresh.token!=='string' || !fresh.token.trim() || /[\r\n]/.test(fresh.token)) {
+          this.expired=true
+          throw this.failure('会话更新失败，请重新登录')
+        }
+        this.session=fresh.token.trim()
+        this.expired=false
+        if(typeof fresh.refresh_token==='string' && fresh.refresh_token) this.renewal=fresh.refresh_token
+      }
+    }
+    throw new Error()
+  }
   diagnostic: string = ''
   private failure(reason: string): Error {
     this.diagnostic = reason
@@ -71,7 +164,7 @@ export class Onelap {
     else if (login && /密码.{0,6}(错误|不正确|有误|不对|不匹配)|账[号户]不存在|用户不存在|wrong password|invalid (credentials|password)|incorrect password/i.test(msg)) {
       reason = '顽鹿提示账号或密码有误，请核对网页登录信息'
     } else if (!login && (status === 401 || code === 401)) reason = '登录会话无效，请退出后重新登录'
-    else if (status === 403) reason = '顽鹿拒绝访问，请在官网检查账号验证要求'
+    else if (status === 403 || code === 403) reason = login?'顽鹿拒绝登录，请在官网检查账号验证要求':'骑行服务拒绝访问。请在官网确认此账号能打开骑行记录，稍后重新登录'
     else if (status === 400 || status === 415 || status === 422) reason = '顽鹿未接受请求格式，请反馈错误码'
     return this.failure(reason + tag)
   }
@@ -105,6 +198,8 @@ export class Onelap {
     } finally { clearTimeout(timer) }
   }
   clear() {
+    this.cookies.clear()
+    this.renewal=''
     this.nickname=''
     this.stature=''
     this.mass=''
@@ -119,6 +214,8 @@ export class Onelap {
     this.diagnostic = ''
     let version = this.generation
     this.blocked=false
+    this.retryAuth=false
+    let refresh=url==='https://www.onelap.cn/api/token'
     let login = url === 'https://www.onelap.cn/api/login'
     let req = http.createHttp()
     this.active = req
@@ -147,6 +244,10 @@ export class Onelap {
       }
       let code=Number(result.code)
       this.blocked=status===429 || status===403 || code===403 || code===-2 || /风控|risk.control/i.test(String(result.msg || result.message || result.error || ''))
+      let denied=status===401 || code===401 || status===403 || code===403
+      this.retryAuth=!login && !refresh && denied && code!==-2 && status!==429 &&
+        !/风控|risk.control|验证|captcha|频繁|禁止|无权限|forbidden|permission|锁定/i.test(String(result.msg || result.message || result.error || ''))
+      if (refresh && denied) this.expired=true
       if (!login && (status===401 || code===401)) {
         this.expired=true
         this.session=''
@@ -157,9 +258,10 @@ export class Onelap {
         }
         throw this.rejection(status,result,login)
       }
+      this.remember(res,url)
       let data=result.data
       if (Array.isArray(data)) {
-        if (!login || data.length!==1 || !data[0] || typeof data[0]!=='object') {
+        if ((!login && !refresh) || data.length!==1 || !data[0] || typeof data[0]!=='object') {
           throw this.failure(login?'顽鹿未返回唯一登录会话，请在官网检查账号验证要求':'骑行数据结构异常，请稍后重试')
         }
         return data[0]
@@ -214,11 +316,12 @@ export class Onelap {
     if (generation!==this.generation) throw new Error()
     if (typeof data.token !== 'string' || !data.token.trim() || /[\r\n]/.test(data.token)) throw this.failure('顽鹿响应缺少会话令牌，请在官网检查验证要求')
     this.session = data.token.trim()
+    if(typeof data.refresh_token==='string') this.renewal=data.refresh_token
     this.profile(data)
   }
   async list(page: number): Promise<Activity[]> {
     if (!this.session) throw new Error()
-    let data = await this.request('https://otm.onelap.cn/api/otm/ride_record/list',{
+    let data = await this.readCloud('https://otm.onelap.cn/api/otm/ride_record/list',{
       method:http.RequestMethod.POST,
       header:{'Authorization':this.session,'Content-Type':'application/json','Accept':'application/json'},
       extraData:JSON.stringify({page:page,limit:50})
@@ -230,7 +333,7 @@ export class Onelap {
   }
   async detail(id:string): Promise<ReplyData> {
     if (!this.session || !/^[A-Za-z0-9_-]{1,100}$/.test(id)) throw new Error()
-    return this.request('https://otm.onelap.cn/api/otm/ride_record/analysis/'+id,{
+    return this.readCloud('https://otm.onelap.cn/api/otm/ride_record/analysis/'+id,{
       method:http.RequestMethod.GET,header:{'Authorization':this.session,'Accept':'application/json'}})
   }
   async fit(id:string): Promise<ArrayBuffer> {
@@ -242,7 +345,7 @@ export class Onelap {
     try {
       let code= new util.Base64Helper().encodeToStringSync(new util.TextEncoder().encodeInto(reference))
       let res=await req.request('https://otm.onelap.cn/api/otm/ride_record/analysis/fit_content/'+encodeURIComponent(code),
-        {method:http.RequestMethod.GET,header:{'Authorization':this.session,'Accept':'application/octet-stream'},
+        {method:http.RequestMethod.GET,header:this.headers('https://otm.onelap.cn/api/otm/ride_record/analysis/fit_content/'+encodeURIComponent(code),true),
           expectDataType:http.HttpDataType.ARRAY_BUFFER,usingCache:false,maxRedirects:0,readTimeout:30000,connectTimeout:10000})
       if(res.responseCode!==200 || !(res.result instanceof ArrayBuffer)) throw new Error()
       let bytes=new Uint8Array(res.result)
