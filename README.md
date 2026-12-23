@@ -2,6 +2,18 @@
 
 原生鸿蒙 BLE 设备管理工具，使用 ArkTS 和 ArkUI 编写。项目与迈金、顽鹿无官方关联。
 
+## v0.7.3 青岛及周边离线地图
+
+骑行详情和路线制作直接从安装包加载离线矢量底图。无需登录和联网，不再访问在线瓦片。可拖动、缩放、全览或点「青岛」返回市区。超出范围仍可查看轨迹。没有 GPS 点的旧记录需通过原始 FIT 文件补充。云端访问被拒绝时停止自动同步，不影响离线功能。
+
+数据范围为山东提取文件内东经 119.40° 至 121.15°、北纬 35.45° 至 37.15° 附近。道路、水系、海岸线、绿地与地名按缩放级别简化显示，实际覆盖随数据源而异。路线点直线相连，不提供道路通行判断或转向导航。
+
+### 离线数据与许可
+
+[© OpenStreetMap contributors](https://www.openstreetmap.org/copyright) · [OpenStreetMap France 山东提取文件](https://download.openstreetmap.fr/extracts/asia/china/)。随包的 [qingdao.rpmdata](entry/src/main/resources/rawfile/qingdao.rpmdata) 是开放的衍生数据库，按 [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/) 提供。地图包仅含公开地理数据，不含用户记录。
+
+重建方法为安装 Python 与 osmium 4.4.0，从上述目录下载 shandong-latest.osm.pbf，在项目根目录执行 python tools/build_map.py shandong-latest.osm.pbf。运行 node tests/map.mjs 检查地图解码和视野覆盖。下方历史版本中的联网地图说明仅适用于旧版。
+
 ## v0.7.2 会话处理与内置地图
 
 - 登录后按域名、路径和有效期携带服务设置的 Cookie。会话令牌和 Cookie 仅保存在内存中。针对可能过期的授权，尝试一次网页令牌刷新，仍被拒绝时停止。真实账号同步结果需在手机确认。

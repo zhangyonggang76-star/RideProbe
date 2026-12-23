@@ -1,16 +1,3 @@
-export class Tile {
-  url: string
-  key: string
-  left: number
-  top: number
-  constructor(z: number,x: number,y: number,left: number,top: number) {
-    this.left=left
-    this.top=top
-    this.key=z+'-'+x+'-'+y
-    this.url='https://tile.openstreetmap.org/'+z+'/'+x+'/'+y+'.png'
-  }
-}
-
 export class Viewport {
   lat:number
   lon:number
@@ -28,6 +15,8 @@ export function planSamples(points:string[],reverse:boolean):number[][] {
   return reverse?rows.reverse():rows
 }
 export class MapFrame {
+  originX:number=0
+  originY:number=0
   private centerX:number=0.5
   private centerY:number=0.5
   zoom:number=4
@@ -39,7 +28,7 @@ export class MapFrame {
       (x-Math.floor(x))*360-180,Math.min(18,Math.max(2,this.zoom+step)))
   }
   points: number[][] = []
-  tiles: Tile[] = []
+
   constructor(samples:number[][],width:number,height:number,view?:Viewport) {
     let west=2,east=-2,north=2,south=-2
     for (let row of samples) {
@@ -55,7 +44,7 @@ export class MapFrame {
     }
     if (width<60 || height<60) return
     if(samples.length && !this.points.length) return
-    if(!this.points.length && !view) view=new Viewport(35,105,4)
+    if(!this.points.length && !view) view=new Viewport(36.08,120.38,12)
     let fit=Math.min((width-44)/Math.max(east-west,1e-8),(height-44)/Math.max(south-north,1e-8))
     let z=Math.max(0,Math.min(17,Math.floor(Math.log2(fit/256))))
     this.centerX=(west+east)/2
@@ -72,14 +61,11 @@ export class MapFrame {
     let scale=count*256
     let x0=Math.round(this.centerX*scale-width/2)
     let y0=Math.round(this.centerY*scale-height/2)
+    this.originX=x0
+    this.originY=y0
     for(let p of this.points) {
       p[0]=p[0]*scale-x0
       p[1]=p[1]*scale-y0
-    }
-    for(let x=Math.floor(x0/256);x*256<x0+width;x++) {
-      for(let y=Math.floor(y0/256);y*256<y0+height;y++) {
-        if (y>=0 && y<count) this.tiles.push(new Tile(z,(x%count+count)%count,y,x*256-x0,y*256-y0))
-      }
     }
   }
 }

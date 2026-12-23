@@ -359,6 +359,10 @@ struct Index {
         (first && this.cloud.more?'。点同步骑行记录可继续读取历史。':'')
     } catch {
       let reason=this.cloud.diagnostic || '同步中断，请检查网络和本机可用空间'
+      if(this.cloud.blocked) {
+        this.autoPull=false
+        reason='云端同步受限，已关闭连接后自动同步。本机地图与 FIT 导入可正常使用。'+reason
+      }
       if (this.cloud.expired) { this.signOut(); prefix='' }
       this.syncText=prefix+reason+(saved?'，已保存 '+saved+' 条':'')
     } finally { this.syncing=false }
@@ -489,7 +493,7 @@ struct Index {
   @Builder
   planView() {
     this.heading('路线制作')
-    this.hint('加载底图后拖动地图，用加减号缩放。将十字准星移到目标位置，按顺序添加路线点。也可以导入 GPX。')
+    this.hint('青岛及周边底图已内置。拖动地图，用加减号缩放。将十字准星移到目标位置，按顺序添加路线点。也可以导入 GPX。')
     ForEach([this.mapKey],(key:number)=>{
       TrackMap({editing:true,revision:this.planRevision,readPlan:()=>planSamples(this.points,this.reversePlan),
         addPoint:(p:string)=>{
@@ -1430,7 +1434,7 @@ struct Index {
       this.line('软件设置','',()=>{this.go('settings')})
       this.line('隐私与存储','',()=>{this.go('privacy')})
       this.line('使用帮助','',()=>{this.go('help')})
-      this.line('关于骑行助手','v0.7.2',()=>{this.go('about')})
+      this.line('关于骑行助手','v0.7.3',()=>{this.go('about')})
     }.backgroundColor(this.tone.card).borderRadius(20)
   }
   async exportData() {
@@ -1502,7 +1506,7 @@ struct Index {
       if (this.error) { Text(this.error).fontColor('#D55343') }
     } else if (this.selected==='privacy') {
       this.heading('本机存储')
-      this.hint('应用将个人资料、骑行摘要、偏好设置和已连接设备标识保存在本机。可选登录仅向顽鹿服务请求账号及云端记录，退出后清除内存中的登录令牌。FIT 和 GPX 采样坐标、运动指标保存在本机，删除记录会移除详情。仅在确认加载底图时请求地图瓦片。导出的 JSON 包含备注，请妥善保管。')
+      this.hint('应用将个人资料、骑行摘要、偏好设置和已连接设备标识保存在本机。可选登录仅向顽鹿服务请求账号及云端记录，退出后清除内存中的登录令牌。FIT 和 GPX 采样坐标、运动指标保存在本机，删除记录会移除详情。底图随应用安装，查看轨迹和制作路线无需联网。导出的 JSON 包含备注，请妥善保管。')
       this.hint('移除设备不会删除骑行记录。卸载应用可能丢失本机记录，请提前导出。')
       Column() {
         this.line('清空本次连接日志',String(this.logs.length)+' 条',()=>{this.logs=[];this.copyState=''})
@@ -1518,7 +1522,7 @@ struct Index {
       this.hint('蓝牙通知计数不代表档位。换挡标记仅记录时间，不会发送变速指令。')
     } else {
       Image($r('app.media.bike')).width(76).height(76).borderRadius(20)
-      Text('RideProbe  0.7.2').fontSize(22).fontColor(this.tone.ink).fontWeight(FontWeight.Bold)
+      Text('RideProbe  0.7.3').fontSize(22).fontColor(this.tone.ink).fontWeight(FontWeight.Bold)
       this.hint('独立开发的鸿蒙骑行助手，与迈金和顽鹿无官方关联。')
       this.line('使用帮助','',()=>{this.go('help')})
       this.line('隐私与存储','',()=>{this.go('privacy')})
