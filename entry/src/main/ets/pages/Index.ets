@@ -1,3 +1,6 @@
+import { TrackMap, SparkLine } from './RidePlot'
+import { series } from './Plot'
+import { materialStyle, dropTab } from './Navigation'
 import { Onelap } from './Onelap'
 import { summary, routePoints, routeXml } from './Cloud'
 import { deviceInfo } from '@kit.BasicServicesKit'
@@ -11,7 +14,7 @@ import { uiMaterial } from '@kit.ArkUI'
 
 import { fileIo as fs, picker } from '@kit.CoreFileKit'
 import { util } from '@kit.ArkTS'
-import { Ride, Stats, Week, Palette, filterPeriod, day, duration, validRide, fromFit, fromGpx } from './Rides'
+import { RideDetail, Lap, clockTime, Ride, Stats, Week, Palette, filterPeriod, day, duration, validRide, fromFit, fromGpx } from './Rides'
 
 @Observed
 class Unit {
@@ -260,8 +263,12 @@ struct Index {
       if (!this.active) return
       this.logged=true
       this.loginName=''
-      this.syncText='已登录，请点同步读取骑行记录。'
-    } catch { this.syncText='登录未完成。请在顽鹿官网核对账号、密码和验证要求，或稍后重试。' }
+      if (this.cloud.nickname) this.nick=this.cloud.nickname
+      if (this.cloud.stature) this.stature=this.cloud.stature
+      if (this.cloud.mass) this.mass=this.cloud.mass
+      if(this.cloud.nickname || this.cloud.stature || this.cloud.mass) this.persist()
+      this.syncText='已登录。'+(this.cloud.stature && this.cloud.mass?'已更新身高和体重。':'未返回完整身高体重，缺失项保留本机值。')+'点同步读取骑行记录。'
+    } catch { this.syncText=this.cloud.diagnostic || '登录未完成，请稍后重试。' }
     finally { this.syncing=false }
   }
   signOut() {
@@ -322,10 +329,11 @@ struct Index {
       if (added.length) {
         await book.flush()
         this.rides=this.sortRides(this.rides.concat(added))
+        this.listRevision++
       }
       this.syncText=(auto?'连接后同步':'同步完成')+' · 新增 '+added.length+' 条，已存在 '+(seen.size-added.length)+' 条，跳过 '+skipped+' 条'
     } catch {
-      this.syncText='同步未完成。请检查网络或重新登录，接口可能已变更。'
+      this.syncText=this.cloud.diagnostic || '同步未完成，请稍后重试。'
     } finally { this.syncing=false }
   }
   @Builder
@@ -333,12 +341,12 @@ struct Index {
     Column({space:14}) {
       this.heading(this.logged?'顽鹿账号已登录':'顽鹿运动 · 实验性接入')
       if (!this.logged) {
-        this.hint('仅使用自己的账号。此功能使用非官方适配的顽鹿网页接口。点击登录会通过 HTTPS 向 www.onelap.cn 发送账号及密码摘要。会话令牌仅保存在内存中。')
+        this.hint('仅使用自己的账号。此功能使用非官方适配的顽鹿网页接口。点击登录会通过 HTTPS 向 www.onelap.cn 发送账号及密码摘要。登录返回的昵称、身高和体重将更新本机资料。会话令牌仅保存在内存中。')
         TextInput({text:this.loginName,placeholder:'顽鹿账号'}).fontColor(this.tone.ink).backgroundColor(this.tone.bg)
           .height(48).maxLength(160).onChange((v:string)=>{this.loginName=v})
-        TextInput({text:this.secret,placeholder:'顽鹿密码'}).type(InputType.Password).enableAutoFill(false).showPasswordIcon(false)
+        TextInput({text:this.secret,placeholder:'顽鹿密码'}).type(InputType.Password).enableAutoFill(false).showPasswordIcon(true)
           .fontColor(this.tone.ink).backgroundColor(this.tone.bg).height(48).maxLength(256).onChange((v:string)=>{this.secret=v})
-        Button('登录顽鹿').width('100%').backgroundColor(this.themeColor()).enabled(!this.syncing && !!this.loginName.trim() && !!this.secret)
+        Button(this.syncing?'正在登录…':'登录顽鹿').width('100%').backgroundColor(this.themeColor()).enabled(!this.syncing && !!this.loginName.trim() && !!this.secret)
           .onClick(()=>{this.signIn()})
       } else {
         this.hint('仅从 otm.onelap.cn 读取账号已上传的骑行摘要。手动同步最多读取最近 1,000 条。摘要加入本机列表，退出登录后仍保留。')
@@ -713,6 +721,30 @@ struct Index {
   @Provide tone: Palette = new Palette(false,0)
   @StorageLink('systemNight') @Watch('recolor') night: boolean = false
   @State currentTab: number = 0
+  private tabWidth: number = 0
+  private dragId: number = -1
+  private dragX: number = 0
+  private dragY: number = 0
+
+  private trackBar(index: number, event: TouchEvent) {
+    if (event.type === TouchType.Cancel || event.touches.length > 1) {
+      this.dragId = -1
+      return
+    }
+    if (!event.changedTouches.length) return
+    let finger = event.changedTouches[0]
+    if (event.type === TouchType.Down) {
+      this.dragId = finger.id
+      this.dragX = finger.x
+      this.dragY = finger.y
+    } else if (event.type === TouchType.Up && this.dragId === finger.id) {
+      this.dragId = -1
+      let distance = Math.abs(finger.x - this.dragX)
+      if (distance < 8 || distance < Math.abs(finger.y - this.dragY)) return
+      let target = dropTab(index, finger.x, this.tabWidth)
+      if (target !== this.currentTab) this.nav.changeIndex(target)
+    }
+  }
   @State mode: number = 0
   @State accent: number = 0
   @State glass: number = 3
@@ -720,6 +752,40 @@ struct Index {
   @State miles: boolean = false
   @State nativeGlass: boolean = false
   @State period: number = 0
+  @State listRevision: number = 0
+  @State section: number = 0
+  @State detail: RideDetail = new RideDetail()
+  private pendingDetail?: RideDetail
+  private dataScroll: Scroller = new Scroller()
+
+  private extraPath(id:string):string {
+    let ctx=this.getUIContext().getHostContext() as common.UIAbilityContext
+    if (!/^[A-Za-z0-9_-]+$/.test(id)) throw new Error()
+    return ctx.filesDir+'/activity_'+id+'.json'
+  }
+  private storeDetail(id:string, d:RideDetail) {
+    let path=this.extraPath(id)
+    let file=fs.openSync(path+'.new',fs.OpenMode.CREATE|fs.OpenMode.WRITE_ONLY|fs.OpenMode.TRUNC)
+    try {
+      let raw=JSON.stringify(d)
+      if(fs.writeSync(file.fd,raw)!==raw.length) throw new Error()
+    } finally { fs.closeSync(file) }
+    fs.renameSync(path+'.new',path)
+  }
+  private openRide(r:Ride) {
+    this.current=r
+    this.section=0
+    this.detail=new RideDetail()
+    try {
+      let path=this.extraPath(r.id)
+      if(fs.accessSync(path)) this.detail=JSON.parse(fs.readTextSync(path)) as RideDetail
+    } catch { this.notice('详情读取失败','仍可查看摘要或重新补充 FIT 文件。') }
+    this.go('ride')
+  }
+  private filterData(n:number) {
+    this.period=n
+    this.listRevision++
+  }
   @State rides: Ride[] = []
   @State current: Ride = { id:'', title:'', date:'', minutes:0, climb:0, km:0, note:'' }
   @State nick: string = ''
@@ -765,6 +831,7 @@ struct Index {
         if (record.id === key) list.push(record)
       }
       this.rides = this.sortRides(list)
+      this.listRevision++
       this.ready = true
     } catch { this.notice('读取失败','无法打开本机数据，请重新启动应用。') }
   }
@@ -795,30 +862,39 @@ struct Index {
     if (this.saving || !this.ready || !this.book) return
     this.saving = true
     try {
-      if (remove) this.book.deleteSync(r.id)
+      if (!remove && this.pendingDetail) this.storeDetail(r.id,this.pendingDetail)
+      if (remove) {
+        let path=this.extraPath(r.id)
+        if (fs.accessSync(path)) fs.unlinkSync(path)
+        this.book.deleteSync(r.id)
+      }
       else this.book.putSync(r.id,JSON.stringify(r))
       await this.book.flush()
       let rows = this.rides.filter((v: Ride) => v.id !== r.id)
       if (!remove) rows.push(r)
       this.rides = this.sortRides(rows)
-      this.period = 0
+      this.pendingDetail=undefined
+      this.filterData(0)
       this.root(1)
+      setTimeout(()=>{ if(this.currentTab===1) this.dataScroll.scrollEdge(Edge.Top) },64)
     } catch { this.notice('保存失败','请检查可用存储空间后重试。') }
     finally { this.saving = false }
   }
   startForm(r?: Ride) {
+    this.pendingDetail=r?.detail
     this.current = r || {id:'',title:'骑行',date:day(new Date()),minutes:0,km:0,climb:0,note:''}
     this.fields = [this.current.title,this.current.date,r ? String(r.km) : '',r ? String(r.minutes) : '',String(this.current.climb),this.current.note]
     this.go('form')
   }
-  async pickTrack(fit:boolean=false) {
+  async pickTrack(fit:boolean=false,patch:boolean=false) {
     if (this.loading) return
     this.loading = true
     try {
       let ctx = this.getUIContext().getHostContext() as common.UIAbilityContext
+      let originalId=this.current.id
       let pick = new picker.DocumentViewPicker(ctx)
       let uris = await pick.select({maxSelectNumber:1,fileSuffixFilters:fit?['FIT|.fit']:['GPX|.gpx']})
-      if (!uris.length || (this.selected !== 'add' && this.selected !== 'sync')) return
+      if (!uris.length || ((patch ? this.selected!=='ride' : this.selected !== 'add' && this.selected !== 'sync'))) return
       let file = await fs.open(uris[0],fs.OpenMode.READ_ONLY)
       let parsed: Ride | undefined = undefined
       try {
@@ -829,14 +905,27 @@ struct Index {
         if (n !== size) throw new Error()
         parsed = fit ? fromFit(data) : fromGpx(util.TextDecoder.create('utf-8').decodeToString(new Uint8Array(data)))
       } finally { await fs.close(file) }
-      if (this.selected !== 'add' && this.selected !== 'sync') return
+      if ((patch ? this.selected!=='ride' : this.selected !== 'add' && this.selected !== 'sync')) return
       if (!parsed) return
       let r = parsed
+      if (patch) {
+        if (originalId!==this.current.id || !r.detail) return
+        if (r.date!==this.current.date || Math.abs(r.km-this.current.km)>0.1 || Math.abs(r.minutes-this.current.minutes)>1) {
+          this.notice('文件不匹配','请选择同一天、里程与时长相符的原始骑行文件。')
+          return
+        }
+        this.storeDetail(originalId,r.detail)
+        this.detail=r.detail
+        this.section=0
+        this.notice('已补充详情','原记录的名称、备注和统计保持不变。')
+        return
+      }
       this.startForm(r)
       if (this.rides.some((v: Ride)=>v.date===r.date && v.km===r.km && v.minutes===r.minutes)) {
         this.error = '已有同日、同里程、同时长记录，请确认是否重复。'
       }
-    } catch { this.error = fit ? '请选择 8 MB 以内、校验完整且含骑行摘要的 FIT。' : '请选择 8 MB 以内、包含时间和坐标的 GPX。' }
+    } catch { if(patch) {this.notice('补充失败','请检查 FIT 文件及本机存储空间。');return}
+      this.error = fit ? '请选择 8 MB 以内、校验完整且含骑行摘要的 FIT。' : '请选择 8 MB 以内、包含时间和坐标的 GPX。' }
     finally { this.loading = false }
   }
   submit() {
@@ -979,7 +1068,7 @@ struct Index {
     if (!rows.length) {
       Column({space:12}) {
         Text('暂无骑行记录').fontSize(18).fontWeight(FontWeight.Medium).fontColor(this.tone.ink)
-        Text('手动补录或导入 GPX 轨迹').fontColor(this.tone.muted).fontSize(14)
+        Text('手动补录或导入 FIT、GPX 文件').fontColor(this.tone.muted).fontSize(14)
         Button('添加骑行').backgroundColor(this.themeColor()).onClick(()=>{this.go('add')})
       }.width('100%').padding(28).backgroundColor(this.tone.card).borderRadius(22)
     }
@@ -993,7 +1082,7 @@ struct Index {
         Text(duration(r.minutes) + '    ·    ' + this.dist(r.km * 60 / r.minutes) + ' ' + this.unit() + '/h    ·    ↑ ' + r.climb + ' m')
           .fontColor(this.tone.muted).fontSize(13)
       }.alignItems(HorizontalAlign.Start).width('100%').padding(17).backgroundColor(this.tone.card).borderRadius(20)
-        .onClick(()=>{this.current = r; this.go('ride')})
+        .onClick(()=>{this.openRide(r)})
     },(r: Ride)=>r.id)
   }
   @Builder
@@ -1008,19 +1097,157 @@ struct Index {
     }.padding(4).width('100%').backgroundColor(this.tone.card).borderRadius(24)
   }
   @Builder
-  dataView(rows: Ride[]) {
-    this.choices(['全部','本周','本月','本年'],this.period,(n:number)=>{this.period=n})
+  dataView() {
+    Row({space:3}) {
+      ForEach(['全部','本周','本月','本年'],(label:string,i:number)=>{
+        Button(label).height(38).layoutWeight(1).fontSize(14)
+          .fontColor(this.period===i?Color.White:this.tone.muted)
+          .backgroundColor(this.period===i?this.themeColor():Color.Transparent)
+          .onClick(()=>{this.filterData(i)})
+      },(label:string)=>label)
+    }.padding(4).width('100%').backgroundColor(this.tone.card).borderRadius(24)
+    ForEach([String(this.listRevision)+'-'+this.period+'-'+this.miles],(revision:string)=>{
+      this.periodStats(filterPeriod(this.rides,this.period,new Date()))
+    },(key:string)=>key)
+  }
+  @Builder
+  periodStats(rows:Ride[]) {
     this.statsPanel(rows,new Stats(rows))
+  }
+  private recorded(n:number):string { return n>0?String(n):'—' }
+  private hasMap():boolean {
+    return this.detail.samples.filter((p:number[])=>Math.abs(p[0])<=85.05 && Math.abs(p[1])<=180).length>1
+  }
+  private best():string[] {
+    let result:string[]=[]
+    let prev=this.rides.filter((r:Ride)=>r.id!==this.current.id && r.date<=this.current.date)
+    if(!prev.length) return result
+    if(prev.every((r:Ride)=>r.km<this.current.km)) result.push('最远里程   '+this.dist(this.current.km)+' '+this.unit())
+    if(prev.every((r:Ride)=>r.minutes<this.current.minutes)) result.push('最长骑行   '+clockTime(this.current.minutes*60))
+    if(prev.every((r:Ride)=>r.climb<this.current.climb)) result.push('最高爬升   '+this.current.climb+' m')
+    if(prev.every((r:Ride)=>r.km/r.minutes<this.current.km/this.current.minutes)) result.push('最快均速   '+this.dist(this.current.km*60/this.current.minutes)+' '+this.unit()+'/h')
+    return result
+  }
+  @Builder
+  overview() {
+    if(this.hasMap()) {
+      TrackMap({samples:this.detail.samples})
+      this.hint('速度由慢到快   蓝 · 绿 · 橙 · 红   /   无速度时为蓝色')
+    }
+    Column({space:17}) {
+      Row() {
+        Column({space:6}) {
+          Text(this.nick || '骑行者').fontSize(18).fontWeight(FontWeight.Bold).fontColor(this.tone.ink).maxLines(1)
+          Text(this.current.date+(this.detail.started?'  '+new Date(this.detail.started).toTimeString().slice(0,5):''))
+            .fontSize(12).fontColor(this.tone.muted)
+        }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+        Text(this.dist(this.current.km)).fontSize(32).fontWeight(FontWeight.Bold).fontColor(this.tone.ink)
+        Text(' '+this.unit()).fontColor(this.tone.muted)
+      }.width('100%')
+      Divider().color(this.tone.soft)
+      Row() {
+        this.metric('最高速度 '+this.unit()+'/h',this.detail.topSpeed?this.dist(this.detail.topSpeed):'—')
+        this.metric('骑行时长',clockTime(this.current.minutes*60))
+        this.metric('消耗 kcal',this.recorded(this.detail.calories))
+      }.width('100%')
+      Row() {
+        this.metric('均速 '+this.unit()+'/h',this.dist(this.current.km*60/this.current.minutes))
+        this.metric('总时长',this.detail.elapsed?clockTime(this.detail.elapsed):'—')
+        this.metric('爬升 m',String(this.current.climb))
+      }.width('100%')
+      Row() {
+        this.metric('平均功率 W',this.recorded(this.detail.watts))
+        this.metric('平均心率 bpm',this.recorded(this.detail.hr))
+        this.metric('平均踏频 rpm',this.recorded(this.detail.cadence))
+      }.width('100%')
+    }.padding(16).width('100%').backgroundColor(this.tone.card).borderRadius(20)
+    if(this.best().length) {
+      Column({space:14}) {
+        this.heading('本次最佳')
+        ForEach(this.best(),(label:string)=>{
+          Text('↑   '+label).fontSize(16).fontWeight(FontWeight.Medium).fontColor(this.tone.blue).width('100%')
+        },(label:string)=>label)
+        this.hint('与本机截至当日的其他骑行记录比较')
+      }.padding(18).width('100%').backgroundColor(this.tone.card).borderRadius(20)
+    }
+  }
+  @Builder
+  chart(name:string,values:number[],color:string) {
+    if(values.length>=2) {
+      Column({space:10}) {
+        this.heading(name)
+        SparkLine({values:values,color:color})
+        this.hint('最低 '+Math.min(...values).toFixed(1)+'    ·    最高 '+Math.max(...values).toFixed(1))
+      }.width('100%').padding(16).backgroundColor(this.tone.card).borderRadius(18)
+    }
   }
   @Builder
   rideView() {
     this.heading(this.current.title)
-    this.hero(new Stats([this.current]), this.current.date)
-    Row() {
-      this.metric('平均速度',this.dist(this.current.km*60/this.current.minutes)+' '+this.unit()+'/h')
-      this.metric('爬升',this.current.climb+' m')
-    }.width('100%').padding(18).backgroundColor(this.tone.card).borderRadius(18)
-    if (this.current.note) { this.hint(this.current.note) }
+    Row({space:2}) {
+      ForEach(['概览','详情','图表','计圈'],(title:string,i:number)=>{
+        Button(title).fontSize(14).height(36).layoutWeight(1)
+          .fontColor(this.section===i?Color.White:this.tone.muted)
+          .backgroundColor(this.section===i?this.themeColor():Color.Transparent)
+          .onClick(()=>{this.section=i})
+      },(title:string)=>title)
+    }.padding(4).width('100%').backgroundColor(this.tone.card).borderRadius(22)
+    if(this.section===0) {
+      this.overview()
+      if (this.current.note) { this.hint(this.current.note) }
+    } else if(this.section===1) {
+      Column({space:18}) {
+        this.heading('速度与海拔')
+        Row() {
+          this.metric('里程 '+this.unit(),this.dist(this.current.km))
+          this.metric('爬升 m',String(this.current.climb))
+          this.metric('下降 m',this.recorded(this.detail.descent))
+        }.width('100%')
+        Row() {
+          this.metric('均速 '+this.unit()+'/h',this.dist(this.current.km*60/this.current.minutes))
+          this.metric('最高 '+this.unit()+'/h',this.detail.topSpeed?this.dist(this.detail.topSpeed):'—')
+          this.metric('暂停时间',this.detail.elapsed?clockTime(Math.max(0,this.detail.elapsed-this.current.minutes*60)):'—')
+        }.width('100%')
+        this.heading('心率与踏频')
+        Row() {
+          this.metric('平均心率 bpm',this.recorded(this.detail.hr))
+          this.metric('最大心率 bpm',this.recorded(this.detail.maxHr))
+        }.width('100%')
+        Row() {
+          this.metric('平均踏频 rpm',this.recorded(this.detail.cadence))
+          this.metric('最大踏频 rpm',this.recorded(this.detail.maxCadence))
+        }.width('100%')
+        this.heading('功率')
+        Row() {
+          this.metric('平均 W',this.recorded(this.detail.watts))
+          this.metric('最大 W',this.recorded(this.detail.maxWatts))
+          this.metric('标准化 W',this.recorded(this.detail.powerNP))
+        }.width('100%')
+        this.hint('— 表示未取得该指标。旧版摘要可用原 FIT 文件补充。')
+      }.padding(16).width('100%').backgroundColor(this.tone.card).borderRadius(20)
+    } else if(this.section===2) {
+      if (this.detail.samples.some((p:number[])=>p[2]>=0 || p[3]>-9999 || p[4]>0 || p[5]>0 || p[6]>0)) {
+        this.hint('按采样顺序展示，跳过无效点，曲线范围以采样值为准。')
+        this.chart('速度 · '+this.unit()+'/h',series(this.detail.samples,2,this.miles),'#1B88EE')
+        this.chart('海拔 · m',series(this.detail.samples,3),'#08A783')
+        this.chart('心率 · bpm',series(this.detail.samples,4),'#E24B5F')
+        this.chart('踏频 · rpm',series(this.detail.samples,5),'#F09830')
+        this.chart('功率 · W',series(this.detail.samples,6),'#8964E8')
+      } else { this.hint('暂无曲线数据，可用原 FIT 文件补充。') }
+    } else {
+      if(!this.detail.laps.length) { this.hint('本次记录没有可用的计圈数据。') }
+      ForEach(this.detail.laps,(lap:Lap,i:number)=>{
+        Column({space:10}) {
+          this.heading('第 '+(i+1)+' 圈   ·   '+this.dist(lap.km)+' '+this.unit())
+          this.hint(clockTime(lap.seconds)+'   ·   '+this.dist(lap.km*3600/lap.seconds)+' '+this.unit()+'/h')
+          this.hint('心率 '+this.recorded(lap.hr)+' bpm    ·    功率 '+this.recorded(lap.watts)+' W')
+        }.padding(16).backgroundColor(this.tone.card).borderRadius(18).width('100%')
+      },(lap:Lap,i:number)=>String(i))
+    }
+    if (!this.detail.started) {
+      Button('补充 FIT 详情').width('100%').fontColor(this.tone.blue).backgroundColor(this.tone.card)
+        .enabled(!this.loading).onClick(()=>{this.pickTrack(true,true)})
+    }
     if (this.current.id.startsWith('ol_')) {
       Button(this.logged?'导出云端原始 FIT':'登录后导出 FIT').width('100%').fontColor(this.tone.blue)
         .backgroundColor(this.tone.card).enabled(!this.syncing).onClick(()=>{if(this.logged)this.exportFit();else this.go('account')})
@@ -1068,14 +1295,14 @@ struct Index {
   @Builder
   meView() {
     Row({space:16}) {
-      Text(this.nick ? this.nick.slice(0,1) : '骑').fontSize(25).fontColor(Color.White).fontWeight(FontWeight.Bold)
+      Text(this.logged && this.nick ? this.nick.slice(0,1) : '骑').fontSize(25).fontColor(Color.White).fontWeight(FontWeight.Bold)
         .width(62).height(62).textAlign(TextAlign.Center).backgroundColor(this.themeColor()).borderRadius(31)
       Column({space:6}) {
-        Text(this.nick || '创建骑行档案').fontSize(20).fontWeight(FontWeight.Bold).fontColor(this.tone.ink).maxLines(1)
-        Text(this.logged?'顽鹿已登录   ·   编辑资料':'本机档案   ·   编辑资料').fontSize(13).fontColor(this.tone.muted)
+        Text(this.logged?(this.nick || '顽鹿骑行者'):'登录顽鹿账号').fontSize(20).fontWeight(FontWeight.Bold).fontColor(this.tone.ink).maxLines(1)
+        Text(this.logged?'已登录   ·   管理账号与同步':'登录后同步骑行与个人资料').fontSize(13).fontColor(this.tone.muted)
       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
       Text('›').fontSize(26).fontColor(this.tone.muted)
-    }.padding(18).width('100%').backgroundColor(this.tone.card).borderRadius(22).onClick(()=>{this.editProfile()})
+    }.padding(18).width('100%').backgroundColor(this.tone.card).borderRadius(22).onClick(()=>{this.go('account')})
     Row() {
       this.metric('身高 cm',this.stature || '—')
       this.metric('体重 kg',this.mass || '—')
@@ -1083,7 +1310,7 @@ struct Index {
     }.padding(18).width('100%').backgroundColor(this.tone.card).borderRadius(20).onClick(()=>{this.editProfile()})
     this.hint('   设备与账号')
     Column() {
-      this.line('账号与登录',this.logged?'已登录':'未登录',()=>{this.go('account')})
+      this.line('个人资料',this.nick || '编辑',()=>{this.editProfile()})
       this.line('我的设备',String(this.units.length),()=>{this.root(0)})
       this.line('数据同步',this.autoPull?'自动拉取':'手动',()=>{this.go('sync')})
       this.line('我的路线','GPX',()=>{this.go('plan')})
@@ -1159,14 +1386,14 @@ struct Index {
         this.line('导入 GPX',this.loading?'读取中…':'选择文件',()=>{this.pickTrack()})
         this.line('顽鹿云端同步',this.logged?'已登录':'登录',()=>{this.go('account')})
         this.line('我的路线','GPX',()=>{this.go('plan')})
-        this.line('导入 FIT','选择骑行文件',()=>{this.pickTrack(true)})
+        this.line('导入 FIT',this.loading?'读取中…':'选择骑行文件',()=>{this.pickTrack(true)})
         this.line('导出骑行数据','JSON',()=>{this.exportData()})
       }.backgroundColor(this.tone.card).borderRadius(20)
       this.hint('GPX 需包含轨迹点和时间，最大 8 MB。导入后请核对摘要，保存后才会计入统计。')
       if (this.error) { Text(this.error).fontColor('#D55343') }
     } else if (this.selected==='privacy') {
       this.heading('本机存储')
-      this.hint('应用将个人资料、骑行摘要、偏好设置和已连接设备标识保存在本机。可选登录仅向顽鹿服务请求账号及云端记录，退出后清除内存中的登录令牌。GPX 原始坐标不写入档案。导出的 JSON 包含备注，请妥善保管。')
+      this.hint('应用将个人资料、骑行摘要、偏好设置和已连接设备标识保存在本机。可选登录仅向顽鹿服务请求账号及云端记录，退出后清除内存中的登录令牌。FIT 和 GPX 采样坐标、运动指标保存在本机，删除记录会移除详情。仅在确认加载底图时请求地图瓦片。导出的 JSON 包含备注，请妥善保管。')
       this.hint('移除设备不会删除骑行记录。卸载应用可能丢失本机记录，请提前导出。')
       Column() {
         this.line('清空本次连接日志',String(this.logs.length)+' 条',()=>{this.logs=[];this.copyState=''})
@@ -1177,7 +1404,7 @@ struct Index {
       this.heading('连接设备')
       this.hint('打开蓝牙并唤醒设备，在首页点加号。若设备被其他应用占用，请先断开再扫描。点卡片查看信息和诊断。')
       this.heading('骑行数据')
-      this.hint('在数据页点加号手动录入或导入 GPX。周统计从周一开始。平均速度按总里程除以总时长计算。')
+      this.hint('在数据页点加号手动录入或导入 FIT 或 GPX。周统计从周一开始。平均速度按总里程除以总时长计算。')
       this.heading('电变档位')
       this.hint('蓝牙通知计数不代表档位。换挡标记仅记录时间，不会发送变速指令。')
     } else {
@@ -1209,13 +1436,13 @@ struct Index {
       if (deviceInfo.apiAvailable('26.0.0')) {
       Row() { this.tabsContent() }
         .width('89%').constraintSize({maxWidth:480}).height(66).padding(6).borderRadius(34)
-        .systemMaterial(new uiMaterial.ImmersiveMaterial({style:this.glass-1,interactive:true,applyShadow:true,
+        .systemMaterial(new uiMaterial.ImmersiveMaterial({style:materialStyle(this.glass),interactive:true,applyShadow:true,
           materialColor:this.tone.dark?'#79202C3A':'#85FFFFFF',lightEffect:{color:this.tone.blue}}))
       }
     } else {
       Row() { this.tabsContent() }
         .width('89%').constraintSize({maxWidth:480}).height(66).padding(6).borderRadius(34)
-        .backgroundEffect({radius:this.glass*10,color:this.glass===0?this.tone.card:(this.tone.dark?'#DB1D2837':'#DEFFFFFF')})
+        .backgroundEffect({radius:(6-this.glass)*10,color:this.glass===0?this.tone.card:(this.tone.dark?'#DB1D2837':'#DEFFFFFF')})
         .border({width:1,color:this.tone.dark?'#40FFFFFF':'#F0FFFFFF'}).shadow({radius:18,color:'#20132C49',offsetY:5})
     }
   }
@@ -1239,7 +1466,7 @@ struct Index {
         },(label:string,i:number)=>label+week.values[i]+'-'+week.peak)
       }.width('100%')
     }.width('100%').padding(16).borderRadius(20).backgroundColor(this.tone.card)
-      .onClick(()=>{this.period=1;this.root(1)})
+      .onClick(()=>{this.filterData(1);this.root(1)})
   }
 
   @Builder
@@ -1251,7 +1478,7 @@ struct Index {
         Text(this.dist(new Stats(filterPeriod(this.rides,2,new Date())).km)).fontColor(Color.White).fontSize(35).fontWeight(FontWeight.Bold)
         Text('查看骑行数据   ›').fontColor('#DFE5ED').fontSize(13)
       }.alignItems(HorizontalAlign.Start).padding(18)
-    }.width('100%').borderRadius(23).clip(true).backgroundColor('#101217').onClick(()=>{this.period=2;this.root(1)})
+    }.width('100%').borderRadius(23).clip(true).backgroundColor('#101217').onClick(()=>{this.filterData(2);this.root(1)})
     Row({space:10}) {
       Button('我的路线').backgroundColor(this.tone.card).fontColor(this.tone.ink).layoutWeight(1).onClick(()=>{this.go('plan')})
       Button('同步记录').backgroundColor(this.tone.card).fontColor(this.tone.ink).layoutWeight(1).onClick(()=>{this.go('account')})
@@ -1286,13 +1513,12 @@ struct Index {
       Text(title).fontSize(11).fontWeight(index===this.currentTab?FontWeight.Bold:FontWeight.Medium)
         .fontColor(index===this.currentTab?this.tone.blue:this.tone.ink)
     }.justifyContent(FlexAlign.Center).width('100%').height('100%')
-      .parallelGesture(PanGesture({direction:PanDirection.Horizontal,distance:18}).onActionEnd((e:GestureEvent)=>{
-        if (Math.abs(e.offsetX)>28) this.nav.changeIndex(Math.max(0,Math.min(2,this.currentTab+(e.offsetX<0?1:-1))))
-      }))
+      .onAreaChange((oldArea: Area, area: Area) => { this.tabWidth = Number(area.width) })
+      .onTouch((event: TouchEvent) => { this.trackBar(index, event) })
   }
   @Builder
   mainPage(i:number) {
-    Scroll() {
+    Scroll(i===1?this.dataScroll:undefined) {
       Column({space:13}) {
         Row() {
           Text(['首页','骑行数据','我的'][i]).fontSize(29).fontWeight(FontWeight.Bold).fontColor(this.tone.ink).layoutWeight(1)
@@ -1306,7 +1532,7 @@ struct Index {
           }
         }.padding({left:3,right:3,bottom:6}).width('100%')
         if (i===0) { this.homeContent() }
-        else if (i===1) { this.dataView(filterPeriod(this.rides,this.period,new Date())) }
+        else if (i===1) { this.dataView() }
         else { this.meView() }
       }.padding({left:16,right:16,top:this.topInset+12,bottom:this.bottomInset+98}).width('100%').constraintSize({maxWidth:680})
     }.height('100%').width('100%').align(Alignment.Top).scrollBar(BarState.Off)
@@ -1325,7 +1551,7 @@ struct Index {
           .vertical(false).barOverlap(true).barMode(BarMode.Fixed).barHeight(56)
           .barFloatingStyle({barSideMargin:26,barBottomMargin:Math.max(this.bottomInset+3,15),
             maskColor:Color.Transparent,maskHeight:0,adaptToHandedness:false,
-            systemMaterial:new uiMaterial.ImmersiveMaterial({style:this.glass-1,applyShadow:true,
+            systemMaterial:new uiMaterial.ImmersiveMaterial({style:materialStyle(this.glass),applyShadow:true,
               interactive:true,lightEffect:{color:this.tone.blue}})})
           .scrollable(true).animationDuration(340).edgeEffect(EdgeEffect.Spring)
           .onChange((n:number)=>{this.currentTab=n}).width('100%').height('100%')

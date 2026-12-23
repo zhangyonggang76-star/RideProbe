@@ -1,9 +1,23 @@
+import { BusinessError } from '@kit.BasicServicesKit'
 import { http } from '@kit.NetworkKit'
 import { cryptoFramework } from '@kit.CryptoArchitectureKit'
 import { util } from '@kit.ArkTS'
 import { Activity } from './Cloud'
 
-interface ReplyData {
+interface ProfileData {
+  nick_name?: string
+  nickname?: string
+  nickName?: string
+  height?: number
+  weight?: number
+  height_cm?: number
+  weight_kg?: number
+}
+interface ReplyData extends ProfileData {
+  user?: ProfileData
+  profile?: ProfileData
+  userInfo?: ProfileData
+  user_info?: ProfileData
   token?: string
   list?: Activity[]
   total?: number
@@ -18,23 +32,77 @@ interface Pagination {
   has_more?: boolean
 }
 interface Reply {
+  message?: string
+  msg?: string
   code: number
   data?: ReplyData
 }
 
 export class Onelap {
+  diagnostic: string = ''
+  private failure(reason: string): Error {
+    this.diagnostic = reason
+    return new Error(reason)
+  }
+  private transportError(code: number): Error {
+    let reason = '网络请求未完成，请检查手机网络'
+    if (code === 201) reason = '应用缺少联网权限'
+    if (code === 401) reason = '系统拒绝请求参数，请反馈此错误'
+    if (code === 2300006 || code === 2300005) reason = '无法解析域名，请检查 DNS 或切换网络'
+    if (code === 2300007) reason = '无法连接顽鹿服务器，请切换网络重试'
+    if (code === 2300028) reason = '连接或读取超时，请稍后重试'
+    if (code === 2300035 || code === 2300060 || code === 2300077) reason = '安全连接失败，请检查系统时间与网络证书'
+    if (code === 2300047) reason = '接口要求跳转，已停止请求，请在顽鹿官网检查登录'
+    return this.failure(reason + (Number.isInteger(code) ? '（系统 ' + code + '）' : ''))
+  }
+  private rejection(status: number, reply: Reply, login: boolean): Error {
+    let msg = (String(reply.message || '') + ' ' + String(reply.msg || '')).slice(0,512)
+    let code = Number(reply.code)
+    let tag = '（HTTP ' + status + (Number.isInteger(code) && Math.abs(code)<100000000 ? '，业务 ' + code : '') + '）'
+    let reason = login ? '顽鹿未接受登录，暂无法判断账号密码是否正确' : '顽鹿未返回骑行数据'
+    if (status >= 500) reason = '顽鹿服务暂时异常，请稍后重试'
+    else if (status === 429 || /频繁|too many|限流/i.test(msg)) reason = '请求过于频繁，请稍后再试'
+    else if (status >= 300 && status < 400) reason = '顽鹿要求跳转，请先在官网检查登录'
+    else if (status === 404 || status === 405) reason = '顽鹿接口地址或请求方式可能已变更'
+    else if (/验证码|安全验证|人机验证|captcha|verification code/i.test(msg)) reason = '需要额外验证，请在顽鹿官网完成验证'
+    else if (/锁定|冻结|locked/i.test(msg)) reason = '账号受限，请在顽鹿官网处理'
+    else if (login && /密码.{0,6}(错误|不正确|有误|不对|不匹配)|账[号户]不存在|用户不存在|wrong password|invalid (credentials|password)|incorrect password/i.test(msg)) {
+      reason = '顽鹿提示账号或密码有误，请核对网页登录信息'
+    } else if (!login && (status === 401 || code === 401)) reason = '登录会话无效，请退出后重新登录'
+    else if (status === 403) reason = '顽鹿拒绝访问，请在官网检查账号验证要求'
+    else if (status === 400 || status === 415 || status === 422) reason = '顽鹿未接受请求格式，请反馈错误码'
+    return this.failure(reason + tag)
+  }
   total: number = 0
   more: boolean = true
+  nickname: string = ''
+  stature: string = ''
+  mass: string = ''
+  private profile(data:ReplyData) {
+    let p=data.user_info || data.userInfo || data.user || data.profile || data
+    let nick=p.nickname || p.nick_name || p.nickName
+    let h=Number(p.height_cm || p.height)
+    let w=Number(p.weight_kg || p.weight)
+    if (h>=0.5 && h<=2.6 && !p.height_cm) h*=100
+    if (typeof nick==='string') this.nickname=nick.trim().slice(0,24)
+    if (h>=50 && h<=260) this.stature=String(Math.round(h*10)/10)
+    if (w>=10 && w<=500) this.mass=String(Math.round(w*10)/10)
+  }
   private session: string = ''
   private active?: http.HttpRequest
   private generation: number = 0
   clear() {
+    this.nickname=''
+    this.stature=''
+    this.mass=''
     this.generation++
     this.session = ''
     this.active?.destroy()
     this.active = undefined
   }
   private async request(url: string, options: http.HttpRequestOptions): Promise<ReplyData> {
+    this.diagnostic = ''
+    let login = url === 'https://www.onelap.cn/api/login'
     let req = http.createHttp()
     this.active = req
     try {
@@ -43,13 +111,27 @@ export class Onelap {
       options.readTimeout = 18000
       options.maxRedirects = 0
       options.expectDataType = http.HttpDataType.STRING
-      let res = await req.request(url,options)
-      if (res.responseCode !== 200 || typeof res.result !== 'string') throw new Error()
-      let result = JSON.parse(res.result.replace(/("(?:id|activity_id)"\s*:\s*)(\d{16,})(?=\s*[,}])/g,'$1"$2"')) as Reply
-      if (![0,200].includes(Number(result.code)) || !result.data) throw new Error()
+      let res: http.HttpResponse
+      try {
+        res = await req.request(url,options)
+      } catch (err) {
+        throw this.transportError(Number((err as BusinessError).code))
+      }
+      let status = res.responseCode
+      let result: Reply = {code:NaN}
+      if (typeof res.result === 'string') {
+        try {
+          let parsed = JSON.parse(res.result.replace(/("(?:id|activity_id)"\s*:\s*)(\d{16,})(?=\s*[,}])/g,'$1"$2"')) as Reply
+          if (parsed && typeof parsed === 'object') result = parsed
+        } catch {}
+      }
+      if (status !== 200 || ![0,200].includes(Number(result.code)) || !result.data) {
+        if (status === 200 && !Number.isFinite(Number(result.code)) && !result.msg && !result.message) {
+          throw this.failure('服务器已响应，但返回格式异常。请检查网络登录页或反馈接口变化（HTTP 200）')
+        }
+        throw this.rejection(status,result,login)
+      }
       return result.data
-    } catch {
-      throw new Error('顽鹿请求失败')
     } finally {
       if (this.active === req) {
         this.active = undefined
@@ -59,27 +141,33 @@ export class Onelap {
   }
   async login(account: string, password: string) {
     this.clear()
+    this.diagnostic = ''
     let generation = this.generation
     // Website compatibility only. Do not persist the digest or log requests.
 
     let digest = ''
     try {
-    if (canIUse('SystemCapability.Security.CryptoFramework.MessageDigest')) {
-    let md = cryptoFramework.createMd('MD5')
-    await md.update({data:new util.TextEncoder().encodeInto(password)})
-    let hash = (await md.digest()).data
-    for (let part of hash) digest += part.toString(16).padStart(2,'0')
-    } else { throw new Error() }
-    } catch { throw new Error('无法处理登录请求') }
+      if (!canIUse('SystemCapability.Security.CryptoFramework.MessageDigest')) throw new Error()
+      let md = cryptoFramework.createMd('MD5')
+      await md.update({data:new util.TextEncoder().encodeInto(password)})
+      let hash = (await md.digest()).data
+      for (let part of hash) digest += part.toString(16).padStart(2,'0')
+    } catch { throw this.failure('手机未能生成登录摘要，尚未向顽鹿发送请求') }
     if (generation!==this.generation) throw new Error()
+    let boundary = '----RideProbe' + Date.now().toString(16)
+    while (account.includes(boundary)) boundary += 'X'
+    let body = '--' + boundary + '\r\nContent-Disposition: form-data; name="account"\r\n\r\n' + account.trim() +
+      '\r\n--' + boundary + '\r\nContent-Disposition: form-data; name="password"\r\n\r\n' + digest +
+      '\r\n--' + boundary + '--\r\n'
     let data = await this.request('https://www.onelap.cn/api/login',{
       method:http.RequestMethod.POST,
-      header:{'Content-Type':'multipart/form-data','Accept':'application/json'},
-      multiFormDataList:[{name:'account',contentType:'text/plain',data:account},
-        {name:'password',contentType:'text/plain',data:digest}]
+      header:{'Content-Type':'multipart/form-data; boundary=' + boundary,'Accept':'application/json'},
+      extraData:body
     })
-    if (generation!==this.generation || typeof data.token !== 'string' || !data.token.trim()) throw new Error()
+    if (generation!==this.generation) throw new Error()
+    if (typeof data.token !== 'string' || !data.token.trim()) throw this.failure('顽鹿响应缺少会话令牌，请在官网检查验证要求')
     this.session = data.token.trim()
+    this.profile(data)
   }
   async list(page: number): Promise<Activity[]> {
     if (!this.session) throw new Error()
