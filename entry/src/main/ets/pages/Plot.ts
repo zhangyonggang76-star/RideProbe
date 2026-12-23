@@ -29,7 +29,13 @@ export class MapFrame {
   }
   points: number[][] = []
 
-  constructor(samples:number[][],width:number,height:number,view?:Viewport) {
+  // Transform around the two-finger midpoint, measured from the viewport centre.
+  anchored(dx:number,dy:number,scale:number):Viewport {
+    let zoom=Math.min(18,Math.max(2,this.zoom+Math.log2(scale)))
+    let factor=2**(zoom-this.zoom)
+    return this.move(dx*(1/factor-1),dy*(1/factor-1),zoom-this.zoom)
+  }
+  constructor(samples:number[][],width:number,height:number,view?:Viewport,overscan:number=0) {
     let west=2,east=-2,north=2,south=-2
     for (let row of samples) {
       if (Math.abs(row[0])>85.05 || Math.abs(row[1])>180) continue
@@ -45,7 +51,7 @@ export class MapFrame {
     if (width<60 || height<60) return
     if(samples.length && !this.points.length) return
     if(!this.points.length && !view) view=new Viewport(36.08,120.38,12)
-    let fit=Math.min((width-44)/Math.max(east-west,1e-8),(height-44)/Math.max(south-north,1e-8))
+    let fit=Math.min((Math.max(1,width-44-overscan*2))/Math.max(east-west,1e-8),(Math.max(1,height-44-overscan*2))/Math.max(south-north,1e-8))
     let z=Math.max(0,Math.min(17,Math.floor(Math.log2(fit/256))))
     this.centerX=(west+east)/2
     this.centerY=(north+south)/2

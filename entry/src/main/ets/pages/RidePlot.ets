@@ -67,6 +67,52 @@ class LocalPen implements MapPen {
 export struct TrackMap {
   samples: number[][] = []
   editing:boolean=false
+  full:boolean=false
+  initialView?:Viewport
+  toggleFull:(view:Viewport | undefined)=>void=()=>{}
+  @State dx:number=0
+  @State dy:number=0
+  @State magnification:number=1
+  private pinching:boolean=false
+  private anchorX:number=0
+  private anchorY:number=0
+
+  resetTransform() {
+    this.dx=0
+    this.dy=0
+    this.magnification=1
+    this.pinching=false
+  }
+  startPinch(e:GestureEvent) {
+    this.resetTransform()
+    this.pinching=true
+    this.anchorX=e.pinchCenterX-(this.ctx.width-96)/2
+    this.anchorY=e.pinchCenterY-(this.ctx.height-96)/2
+  }
+  scaleMap(e:GestureEvent) {
+    if(!this.pinching || !(e.scale>0)) return
+    this.magnification=Math.max(2**(2-this.zoom),Math.min(2**(18-this.zoom),e.scale))
+    this.dx=this.anchorX*(1-this.magnification)
+    this.dy=this.anchorY*(1-this.magnification)
+  }
+  finishPinch() {
+    if(!this.pinching) return
+    this.view=this.frame.anchored(this.anchorX,this.anchorY,this.magnification)
+    this.resetTransform()
+    this.paint()
+  }
+  pan(e:GestureEvent) {
+    if(this.pinching) return
+    this.dx=e.offsetX
+    this.dy=e.offsetY
+  }
+  finishPan() {
+    if(this.pinching) return
+    let x=this.dx
+    let y=this.dy
+    this.resetTransform()
+    if(x || y) this.shift(x,y,0)
+  }
   readPlan:()=>number[][]=()=>[]
   addPoint:(point:string)=>void=()=>{}
   @Prop @Watch('refreshPlan') revision:number=0
@@ -90,9 +136,11 @@ export struct TrackMap {
   private frame: MapFrame = new MapFrame([],0,0)
   @State status:string='正在读取本机地图'
   @State scaleText:string=''
+  @State ruler:number=0
   private disposed:boolean=false
   aboutToAppear() {
     this.disposed=false
+    this.view=this.initialView
     this.readMap()
   }
   aboutToDisappear() { this.disposed=true; this.ready=false; this.local=undefined }
@@ -109,12 +157,13 @@ export struct TrackMap {
   paint() {
     let c=this.ctx
     this.ready=true
-    this.frame=new MapFrame(this.editing?this.readPlan():this.samples,c.width,c.height,this.view)
+    this.frame=new MapFrame(this.editing?this.readPlan():this.samples,c.width,c.height,this.view,48)
     this.zoom=this.frame.zoom
     let center=this.frame.move(0,0,0)
     let meters=156543.034*Math.cos(center.lat*Math.PI/180)/2**this.zoom
     let size=10**Math.floor(Math.log10(meters*75))
     let distance=meters*75>=size*5?size*5:meters*75>=size*2?size*2:size
+    this.ruler=distance/meters
     this.scaleText=distance>=1000?distance/1000+' km':distance+' m'
     let points=this.frame.points
     c.clearRect(0,0,c.width,c.height)
@@ -130,10 +179,7 @@ export struct TrackMap {
         this.status=count?'青岛及周边 · 离线':this.zoom<6?'请放大查看离线地图':'当前视野无离线要素'
       } catch { this.status='离线数据读取失败' }
     }
-    c.fillStyle='#415164'
-    c.fillRect(10,235,distance/meters,2)
-    c.font='11px sans-serif'
-    c.fillText(this.scaleText,10,231)
+
     if(!points.length) return
     c.lineCap='round'
     for(let pass=0;pass<2;pass++) {
@@ -160,33 +206,65 @@ export struct TrackMap {
       c.stroke()
     }
   }
+  @Builder
+  mapButton(icon:Resource,title:string,enabled:boolean,action:()=>void) {
+    Button({type:ButtonType.Normal}) {
+      Image(icon).width(23).height(23).objectFit(ImageFit.Contain)
+    }.width(40).height(40).padding(0).borderRadius(13).backgroundColor('#F9FFFFFF')
+      .accessibilityText(title).enabled(enabled).onClick(action)
+  }
   build() {
     Column() {
       Stack({alignContent:Alignment.TopStart}) {
-        Canvas(this.ctx).width('100%').height(260).onReady(()=>{this.paint()})
-          .priorityGesture(PanGesture({distance:8}).onActionEnd((e:GestureEvent)=>{this.shift(e.offsetX,e.offsetY,0)}))
+        Stack({alignContent:Alignment.Center}) {
+          Canvas(this.ctx).width('calc(100% + 96vp)').height('calc(100% + 96vp)')
+            .onReady(()=>{this.paint()})
+            .scale({x:this.magnification,y:this.magnification})
+            .translate({x:this.dx,y:this.dy})
+        }.width('100%').height('100%').clip(true)
+          .priorityGesture(GestureGroup(GestureMode.Parallel,
+            PanGesture({fingers:1,distance:3})
+              .onActionUpdate((e:GestureEvent)=>{this.pan(e)})
+              .onActionEnd(()=>{this.finishPan()})
+              .onActionCancel(()=>{if(!this.pinching)this.resetTransform()}),
+            PinchGesture({fingers:2,distance:3})
+              .onActionStart((e:GestureEvent)=>{this.startPinch(e)})
+              .onActionUpdate((e:GestureEvent)=>{this.scaleMap(e)})
+              .onActionEnd(()=>{this.finishPinch()})
+              .onActionCancel(()=>{this.resetTransform()})
+          ))
         if(this.editing) {
-          Text('⊕').fontSize(28).fontColor('#112D48').width(32).height(32).textAlign(TextAlign.Center)
-            .backgroundColor('#BFFFFFFF').borderRadius(16).position({x:'50%',y:130}).translate({x:-16,y:-16})
-            .hitTestBehavior(HitTestMode.None)
+          Image($r('app.media.map_center')).width(28).height(28).backgroundColor('#DCFFFFFF').borderRadius(14)
+            .position({x:'50%',y:'50%'}).translate({x:-14,y:-14}).hitTestBehavior(HitTestMode.None)
         }
+        Column({space:6}) {
+          this.mapButton(this.full?$r('app.media.map_collapse'):$r('app.media.map_expand'),
+            this.full?'退出全屏':'全屏地图',true,()=>{this.toggleFull(this.view)})
+          this.mapButton($r('app.media.map_plus'),'放大',this.zoom<18,()=>{this.shift(0,0,1)})
+          this.mapButton($r('app.media.map_minus'),'缩小',this.zoom>2,()=>{this.shift(0,0,-1)})
+          this.mapButton($r('app.media.map_center'),'路线居中',true,()=>{this.view=undefined;this.paint()})
+        }.position({x:'100%',y:10}).translate({x:-50})
+        Column({space:2}) {
+          Text(this.scaleText).fontSize(10).fontColor('#243949')
+          Row().width(this.ruler).height(2).backgroundColor('#243949')
+        }.backgroundColor('#DFFFFFFF').padding(4).borderRadius(5)
+          .position({x:8,y:'100%'}).translate({y:-48}).hitTestBehavior(HitTestMode.None)
         Text('© OpenStreetMap contributors · openstreetmap.org/copyright')
-            .fontSize(10).fontColor('#233447').backgroundColor('#E6FFFFFF').padding(3).position({x:0,y:239})
-      }.width('100%').height(260).clip(true).backgroundColor('#E7EFF5')
-      Row() {
-        Button('−').width(36).height(36).enabled(this.zoom>2).onClick(()=>{this.shift(0,0,-1)})
-        Button('＋').width(36).height(36).margin({left:6}).enabled(this.zoom<18).onClick(()=>{this.shift(0,0,1)})
-        Button('全览').height(36).fontSize(13).margin({left:6}).onClick(()=>{this.view=undefined;this.paint()})
+          .fontSize(10).fontColor('#233447').backgroundColor('#E6FFFFFF').padding(3)
+          .position({x:0,y:'100%'}).translate({y:-19}).hitTestBehavior(HitTestMode.None)
+      }.width('100%').height(this.full?'100%':286).layoutWeight(this.full?1:0).clip(true).backgroundColor('#E7EFF5')
+      Row({space:5}) {
+        Text(this.status).fontSize(12).fontColor('#415164').layoutWeight(1).maxLines(2)
         if(this.editing) {
-          Button('添加中心点').fontSize(13).height(36).margin({left:6}).layoutWeight(1).onClick(()=>{this.addCenter()})
+          Button('添加中心点').fontSize(13).height(36).padding({left:10,right:10})
+            .backgroundColor('#1464DC').fontColor(Color.White).onClick(()=>{this.addCenter()})
         }
-      }.width('100%').padding(8).backgroundColor('#F3F7FC')
-      Row() {
-        Text(this.status+' · '+this.zoom+' 级').fontSize(12).fontColor('#415164').layoutWeight(1)
-        Button('青岛').fontSize(13).height(34).backgroundColor('#1464DC').fontColor(Color.White)
+        Button('青岛').fontSize(13).height(36).padding({left:10,right:10}).backgroundColor('#FFFFFF').fontColor('#1759B8')
           .onClick(()=>{this.view=new Viewport(36.08,120.38,12);this.paint()})
-      }.width('100%').padding(10).backgroundColor('#F3F7FC')
-    }.width('100%').borderRadius(18).clip(true)
+        Button(this.full?'退出':'全屏').height(36).fontSize(13).padding({left:10,right:10})
+          .backgroundColor('#FFFFFF').fontColor('#1759B8').onClick(()=>{this.toggleFull(this.view)})
+      }.width('100%').padding(8).backgroundColor('#F3F7FC')
+    }.width('100%').height(this.full?'100%':338).borderRadius(this.full?0:18).clip(true)
   }
 }
 

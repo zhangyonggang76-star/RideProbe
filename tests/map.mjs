@@ -19,3 +19,18 @@ for(const [lat,lon] of [[36.065,120.38],[36.106,120.47],[35.96,120.18],[36.31,12
 assert.equal(render(31.23,121.47,14),0)
 assert.throws(()=>drawLocal(bytes.subarray(0,60),12,0,0,340,260,{}))
 console.log('Qingdao offline vector map and coverage tests passed')
+
+const points=[[36.08,120.38],[36.16,120.49]]
+for(const [w,h] of [[348,286],[380,754],[680,326]]){
+  const fit=new MapFrame(points,w+96,h+96,undefined,48)
+  assert(fit.points.every(([x,y])=>x>=68 && y>=68 && x<=w+28 && y<=h+28))
+  for(const factor of [0.6,1.23,2.7]){
+    const focus=new MapFrame(points,w,h,new Viewport(36.08,120.38,11))
+    const x=focus.points[1][0], y=focus.points[1][1]
+    const next=focus.anchored(x-w/2,y-h/2,factor)
+    const after=new MapFrame(points,w,h,next)
+    assert(Math.abs(after.points[1][0]-x)<2 && Math.abs(after.points[1][1]-y)<2)
+    assert(Math.abs(next.zoom-11-Math.log2(factor))<0.00001)
+  }
+}
+console.log('Embedded and full-screen bounds, overscan and anchored pinch passed')

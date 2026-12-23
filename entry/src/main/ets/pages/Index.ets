@@ -1,5 +1,5 @@
 import { TrackMap, SparkLine } from './RidePlot'
-import { series, planSamples } from './Plot'
+import { series, planSamples, Viewport } from './Plot'
 import { materialStyle, dropTab } from './Navigation'
 import { Onelap } from './Onelap'
 import { summary, routePoints, routeXml } from './Cloud'
@@ -234,6 +234,19 @@ struct Index {
   @State secret: string = ''
   @State planSize: number = 0
   @State planRevision:number=0
+  @State fullMap:boolean=false
+  private mapView?:Viewport
+  private expandMap(view?:Viewport) {
+    this.mapView=view
+    this.fullMap=true
+  }
+  private addMapPoint(p:string) {
+    if(this.points.length>=80000 || this.loading) return
+    if(this.reversePlan) this.points.reverse()
+    this.reversePlan=false
+    if(this.points[this.points.length-1]!==p) this.points.push(p)
+    this.updatePlan()
+  }
   @State mapKey:number=0
   @State reversePlan: boolean = false
   @State adjustNote: string = ''
@@ -380,7 +393,7 @@ struct Index {
         Button(this.syncing?'正在登录…':'登录并同步').width('100%').backgroundColor(this.themeColor()).enabled(!this.syncing && !!this.loginName.trim() && !!this.secret)
           .onClick(()=>{this.signIn()})
       } else {
-        this.hint('仅从 otm.onelap.cn 读取账号已上传的骑行摘要。手动同步最多读取 20 页（约 1,000 条）。摘要加入本机列表，退出登录后仍保留。')
+        this.hint('从顽鹿训练平台读取已上传的骑行摘要。手动同步最多读取 20 页（约 1,000 条）。摘要加入本机列表，退出登录后仍保留。')
         Button('同步骑行记录').width('100%').enabled(!this.syncing && !this.saving).backgroundColor(this.themeColor()).onClick(()=>{this.pull(false)})
         Row() {
           Text('连接码表后同步最近 50 条').fontColor(this.tone.ink).fontSize(15).layoutWeight(1)
@@ -389,6 +402,12 @@ struct Index {
         this.hint('仅本次登录生效。连接后读取云端，不会从码表存储中提取文件。记录按云端 ID 去重。')
         Button('退出账号').enabled(!this.syncing).fontColor(this.tone.blue).backgroundColor(this.tone.soft).onClick(()=>{this.signOut()})
       }
+      Button('复制顽鹿运动记录网址').width('100%').fontColor(this.tone.blue).backgroundColor(this.tone.soft)
+        .onClick(()=>{
+          pasteboard.getSystemPasteboard().setData(pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN,'https://u.onelap.cn/recordPage'))
+            .then(()=>{this.notice('网址已复制','请在浏览器打开，登录同一账号后查看训练平台的「运动记录」。')})
+            .catch(()=>{this.notice('运动记录网址','https://u.onelap.cn/recordPage')})
+        })
       if (this.syncText) {
         Text(this.syncText).fontSize(14).lineHeight(22).fontColor(this.tone.ink).width('100%')
       }
@@ -493,16 +512,10 @@ struct Index {
   @Builder
   planView() {
     this.heading('路线制作')
-    this.hint('青岛及周边底图已内置。拖动地图，用加减号缩放。将十字准星移到目标位置，按顺序添加路线点。也可以导入 GPX。')
+    this.hint('青岛及周边底图已内置。单指拖动、双指缩放，点全屏展开地图。将十字准星移到目标位置，按顺序添加路线点。也可以导入 GPX。')
     ForEach([this.mapKey],(key:number)=>{
       TrackMap({editing:true,revision:this.planRevision,readPlan:()=>planSamples(this.points,this.reversePlan),
-        addPoint:(p:string)=>{
-          if(this.points.length>=80000 || this.loading) return
-          if(this.reversePlan) this.points.reverse()
-          this.reversePlan=false
-          if(this.points[this.points.length-1]!==p) this.points.push(p)
-          this.updatePlan()
-        }})
+        toggleFull:(v:Viewport | undefined)=>{this.expandMap(v)},addPoint:(p:string)=>{this.addMapPoint(p)}})
     },(key:number)=>String(key))
     Column({space:12}) {
       Text(this.planSize+' 个路线点  ·  绿起红终').fontColor(this.tone.ink).width('100%')
@@ -1078,6 +1091,7 @@ struct Index {
     if (this.selected) { setTimeout(()=>{if(this.selected)this.scroller.scrollTo({xOffset:0,yOffset:0})},32) }
   }
   onBackPress(): boolean {
+    if(this.fullMap){this.fullMap=false;return true}
     if (!this.selected) return false
     this.back()
     return true
@@ -1233,7 +1247,7 @@ struct Index {
   @Builder
   overview() {
     if(this.hasMap()) {
-      TrackMap({samples:this.detail.samples})
+      TrackMap({samples:this.detail.samples,toggleFull:(v:Viewport | undefined)=>{this.expandMap(v)}})
       Button('用这条轨迹制作路线').width('100%').backgroundColor(this.tone.card).fontColor(this.tone.blue)
         .onClick(()=>{
           if(!this.planSize) { this.useRideTrack();return }
@@ -1434,7 +1448,7 @@ struct Index {
       this.line('软件设置','',()=>{this.go('settings')})
       this.line('隐私与存储','',()=>{this.go('privacy')})
       this.line('使用帮助','',()=>{this.go('help')})
-      this.line('关于骑行助手','v0.7.3',()=>{this.go('about')})
+      this.line('关于骑行助手','v0.7.4',()=>{this.go('about')})
     }.backgroundColor(this.tone.card).borderRadius(20)
   }
   async exportData() {
@@ -1522,7 +1536,7 @@ struct Index {
       this.hint('蓝牙通知计数不代表档位。换挡标记仅记录时间，不会发送变速指令。')
     } else {
       Image($r('app.media.bike')).width(76).height(76).borderRadius(20)
-      Text('RideProbe  0.7.3').fontSize(22).fontColor(this.tone.ink).fontWeight(FontWeight.Bold)
+      Text('RideProbe  0.7.4').fontSize(22).fontColor(this.tone.ink).fontWeight(FontWeight.Bold)
       this.hint('独立开发的鸿蒙骑行助手，与迈金和顽鹿无官方关联。')
       this.line('使用帮助','',()=>{this.go('help')})
       this.line('隐私与存储','',()=>{this.go('privacy')})
@@ -1751,6 +1765,15 @@ struct Index {
           }.layoutWeight(1).width('100%').align(Alignment.Top)
         }.width('100%').height('100%').backgroundColor(this.tone.bg)
           .transition(TransitionEffect.move(TransitionEdge.END).combine(TransitionEffect.opacity(0.7)).animation({duration:300,curve:Curve.EaseOut}))
+      }
+      if(this.fullMap) {
+        Column() {
+          TrackMap({full:true,initialView:this.mapView,editing:this.selected==='plan',samples:this.detail.samples,
+            revision:this.planRevision,readPlan:()=>planSamples(this.points,this.reversePlan),
+            addPoint:(p:string)=>{this.addMapPoint(p)},toggleFull:()=>{this.fullMap=false}})
+        }.width('100%').height('100%').padding({top:this.topInset,bottom:this.bottomInset})
+          .backgroundColor(this.tone.bg)
+          .transition(TransitionEffect.opacity(0).animation({duration:180}))
       }
     }.width('100%').height('100%').backgroundColor(this.tone.bg)
       .expandSafeArea([SafeAreaType.SYSTEM,SafeAreaType.CUTOUT],[SafeAreaEdge.TOP,SafeAreaEdge.BOTTOM])

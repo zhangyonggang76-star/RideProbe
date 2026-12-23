@@ -164,7 +164,7 @@ export class Onelap {
     else if (login && /密码.{0,6}(错误|不正确|有误|不对|不匹配)|账[号户]不存在|用户不存在|wrong password|invalid (credentials|password)|incorrect password/i.test(msg)) {
       reason = '顽鹿提示账号或密码有误，请核对网页登录信息'
     } else if (!login && (status === 401 || code === 401)) reason = '登录会话无效，请退出后重新登录'
-    else if (status === 403 || code === 403) reason = login?'顽鹿拒绝登录，请在官网检查账号验证要求':'骑行服务拒绝访问。请在官网确认此账号能打开骑行记录，稍后重新登录'
+    else if (status === 403 || code === 403) reason = login?'顽鹿拒绝登录，请在官网检查账号验证要求':'骑行服务拒绝访问。可复制训练平台「运动记录」网址核对。网页能查看不代表应用有同步权限'
     else if (status === 400 || status === 415 || status === 422) reason = '顽鹿未接受请求格式，请反馈错误码'
     return this.failure(reason + tag)
   }
