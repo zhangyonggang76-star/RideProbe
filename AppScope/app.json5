@@ -2,8 +2,8 @@
   "app": {
     "bundleName": "com.localride.probe",
     "vendor": "LocalRide",
-    "versionCode": 13,
-    "versionName": "0.8.1",
+    "versionCode": 14,
+    "versionName": "0.8.2",
     "icon": "$media:bike",
     "label": "$string:title"
   }

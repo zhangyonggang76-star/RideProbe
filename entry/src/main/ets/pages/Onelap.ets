@@ -4,7 +4,12 @@ import { cryptoFramework } from '@kit.CryptoArchitectureKit'
 import { util } from '@kit.ArkTS'
 import { Activity } from './Cloud'
 
+interface RoadPoint { lat:number; lng:number }
+interface RoadStep { path:RoadPoint[] }
 interface ProfileData {
+  user_name?:string
+  sex?:number
+  birthday?:string
   nick_name?: string
   nickname?: string
   nickName?: string
@@ -14,6 +19,10 @@ interface ProfileData {
   weight_kg?: number
 }
 interface ReplyData extends ProfileData, Activity {
+  userinfo?:ProfileData
+  nid?:number
+  steps?:RoadStep[]
+  roads?:ReplyData[]
   user?: ProfileData
   profile?: ProfileData
   userInfo?: ProfileData
@@ -48,6 +57,29 @@ class WebCookie {
 }
 
 export class Onelap {
+  sex:string=''
+  birthday:string=''
+  private site:string='https://u.onelap.cn'
+  constructor(website:boolean=false) {
+    if(website) this.site='https://www.onelap.cn'
+  }
+  async userInfo() {
+    if(!this.session) throw new Error()
+    let d=await this.readCloud(this.site+'/api/userinfo',{method:http.RequestMethod.GET})
+    this.profile(d)
+  }
+  async roads():Promise<ReplyData[]> {
+    if(!this.session || this.blocked) throw new Error()
+    let d=await this.readCloud(this.site+'/api/road/list',{method:http.RequestMethod.GET})
+    if(!d.roads) throw new Error()
+    return d.roads
+  }
+  async road(id:string):Promise<RoadStep[]> {
+    if(!/^[0-9]{1,16}$/.test(id)) throw new Error()
+    let d=await this.readCloud(this.site+'/api/road/detail/'+id,{method:http.RequestMethod.GET})
+    if(!d.steps) throw new Error()
+    return d.steps
+  }
   private cookies: Map<string,WebCookie> = new Map()
   private renewal: string = ''
   private retryAuth: boolean = false
@@ -92,8 +124,8 @@ export class Onelap {
     }
   }
   private headers(url:string,binary:boolean=false):Record<string,string> {
-    let web=url==='https://u.onelap.cn/api/login' || url==='https://u.onelap.cn/api/token'
-    if(!web && !url.startsWith('https://u.onelap.cn/api/otm/')) throw new Error()
+    let web=url===this.site+'/api/login' || url===this.site+'/api/token'
+    if(!url.startsWith(this.site+'/api/')) throw new Error()
     let h:Record<string,string>={'Accept':binary?'application/octet-stream':'application/json'}
     if(!web) h['Authorization']=this.session
     let pairs:string[]=[]
@@ -116,7 +148,7 @@ export class Onelap {
         return await this.request(url,options)
       } catch(err) {
         if(version!==this.generation || !this.retryAuth || !this.renewal || attempt>0) throw new Error(this.diagnostic)
-        let endpoint='https://u.onelap.cn/api/token'
+        let endpoint=this.site+'/api/token'
         let headers=this.headers(endpoint)
         headers['Content-Type']='application/json'
         let fresh=await this.request(endpoint,{method:http.RequestMethod.POST,header:headers,
@@ -174,8 +206,10 @@ export class Onelap {
   stature: string = ''
   mass: string = ''
   private profile(data:ReplyData) {
-    let p=data.user_info || data.userInfo || data.user || data.profile || data
-    let nick=p.nickname || p.nick_name || p.nickName
+    let p=data.userinfo || data.user_info || data.userInfo || data.user || data.profile || data
+    if(String(p.sex)==='0' || String(p.sex)==='1') this.sex=Number(p.sex)===1?'男':'女'
+    if(p.birthday && /^\d{4}-\d\d-\d\d/.test(String(p.birthday))) this.birthday=String(p.birthday).slice(0,10)
+    let nick=p.user_name || p.nickname || p.nick_name || p.nickName
     let h=Number(p.height_cm || p.height)
     let w=Number(p.weight_kg || p.weight)
     if (h>=0.5 && h<=2.6 && !p.height_cm) h*=100
@@ -200,6 +234,8 @@ export class Onelap {
   clear() {
     this.cookies.clear()
     this.renewal=''
+    this.sex=''
+    this.birthday=''
     this.nickname=''
     this.stature=''
     this.mass=''
@@ -215,8 +251,8 @@ export class Onelap {
     let version = this.generation
     this.blocked=false
     this.retryAuth=false
-    let refresh=url==='https://u.onelap.cn/api/token'
-    let login = url === 'https://u.onelap.cn/api/login'
+    let refresh=url===this.site+'/api/token'
+    let login = url === this.site+'/api/login'
     let req = http.createHttp()
     this.active = req
     try {
@@ -261,6 +297,8 @@ export class Onelap {
       this.remember(res,url)
       let data=result.data
       if (Array.isArray(data)) {
+        if(url===this.site+'/api/road/list') return {roads:data}
+        if(url===this.site+'/api/userinfo' && data.length===1) return data[0]
         if ((!login && !refresh) || data.length!==1 || !data[0] || typeof data[0]!=='object') {
           throw this.failure(login?'顽鹿未返回唯一登录会话，请在官网检查账号验证要求':'骑行数据结构异常，请稍后重试')
         }
@@ -303,10 +341,19 @@ export class Onelap {
       for (let part of hash) digest += part.toString(16).padStart(2,'0')
     } catch { throw this.failure('手机未能生成登录摘要，尚未向顽鹿发送请求') }
     if (generation!==this.generation) throw new Error()
-    let data = await this.request('https://u.onelap.cn/api/login',{
+    let body=JSON.stringify({account:account.trim(),password:digest})
+    let mime='application/json'
+    if(this.site==='https://www.onelap.cn') {
+      let boundary='----RideProbe'+Date.now().toString(16)
+      while(account.includes(boundary)) boundary+='X'
+      body='--'+boundary+'\r\nContent-Disposition: form-data; name="account"\r\n\r\n'+account.trim()+
+        '\r\n--'+boundary+'\r\nContent-Disposition: form-data; name="password"\r\n\r\n'+digest+'\r\n--'+boundary+'--\r\n'
+      mime='multipart/form-data; boundary='+boundary
+    }
+    let data = await this.request(this.site+'/api/login',{
       method:http.RequestMethod.POST,
-      header:{'Content-Type':'application/json','Accept':'application/json'},
-      extraData:JSON.stringify({account:account.trim(),password:digest})
+      header:{'Content-Type':mime,'Accept':'application/json'},
+      extraData:body
     })
     if (generation!==this.generation) throw new Error()
     if (typeof data.token !== 'string' || !data.token.trim() || /[\r\n]/.test(data.token)) throw this.failure('顽鹿响应缺少会话令牌，请在官网检查验证要求')
@@ -341,7 +388,8 @@ export class Onelap {
       let code= new util.Base64Helper().encodeToStringSync(new util.TextEncoder().encodeInto(reference))
       let res=await req.request('https://u.onelap.cn/api/otm/ride_record/analysis/fit_content/'+encodeURIComponent(code),
         {method:http.RequestMethod.GET,header:this.headers('https://u.onelap.cn/api/otm/ride_record/analysis/fit_content/'+encodeURIComponent(code),true),
-          expectDataType:http.HttpDataType.ARRAY_BUFFER,usingCache:false,maxRedirects:0,readTimeout:30000,connectTimeout:10000})
+          maxLimit:8388608,expectDataType:http.HttpDataType.ARRAY_BUFFER,usingCache:false,maxRedirects:0,readTimeout:30000,connectTimeout:10000})
+      this.blocked=res.responseCode===403 || res.responseCode===429
       if(res.responseCode!==200 || !(res.result instanceof ArrayBuffer)) throw new Error()
       let bytes=new Uint8Array(res.result)
       if(bytes.length<14 || bytes[8]!==46 || bytes[9]!==70 || bytes[10]!==73 || bytes[11]!==84) throw new Error()

@@ -81,19 +81,23 @@ const methods=view.slice(view.indexOf('  async signIn()'),view.indexOf('  @Build
 const View=new Function('summary','validRide',stripTypeScriptTypes('class View {\n'+methods+'\n}')+';return View')(summary,validRide)
 const db=new Map()
 const app=Object.assign(new View(),{filterData(){},active:true,ready:true,loginName:'fixture',secret:'local-test',
-  cloud:client,rides:[],listRevision:0,sortRides:rows=>rows,persist(){},
+  website:{async login(){},async userInfo(){},clear(){}},async enrich(ids){this.enriched=ids},cloud:client,rides:[],listRevision:0,sortRides:rows=>rows,persist(){},
   book:{putSync:(id,raw)=>db.set(id,JSON.parse(raw)),async flush(){}}})
 const first={id:'ride1',start_time:1704067200,total_distance:12000,total_time:1800}
 const page=(list,more)=>JSON.stringify({code:200,data:{list,pagination:{has_more:more}}})
 const auth=JSON.stringify({code:0,data:[{token:'array-fixture',user_info:{nickname:'测试骑友'}}]})
-replies.push(auth,page([first],true))
+const profileReply=JSON.stringify({code:200,data:{userinfo:{nickname:'测试骑友',height:175,weight:70,sex:1,birthday:'2000-01-01'}}})
+replies.push(auth,profileReply,page([first],false))
 await app.signIn()
 assert.equal(app.logged,true)
 assert.equal(app.nick,'测试骑友')
 assert.equal(app.syncing,false)
 assert.equal(requests.at(-1).options.header.Authorization,'array-fixture')
 assert.equal(db.get('ol_ride1').km,12)
-assert.match(app.syncText,/首批读取完成/)
+assert.match(app.syncText,/登录同步完成/)
+assert.equal(app.gender,'男')
+assert.equal(app.birth,'2000-01-01')
+assert.deepEqual(app.enriched,['ol_ride1'])
 replies.push(page([first],true),page([{...first,id:'ride2',total_time:0}],true),
   '{"code":200,"data":{"ridingRecord":{"id":999,"total_time":1200}}}',{responseCode:503,result:'{}'})
 await app.pull(false)
@@ -157,14 +161,39 @@ assert.equal(client.blocked,true)
 client.clear()
 const third={...first,id:'ride3'}
 const fourth={...first,id:'ride4'}
-replies.push(auth,page([first,third],true),page([first,third],true),page([third,fourth],false))
+replies.push(auth,profileReply,page([first,third],true),page([third,fourth],false))
 app.loginName='fixture'
 app.secret='local-test'
 await app.signIn()
-assert.equal(db.size,3)
+assert.equal(db.size,4)
+assert.deepEqual(app.enriched,['ol_ride1','ol_ride3','ol_ride4'])
+replies.push(page([first,third],true),page([third,fourth],false))
 await app.pull(false)
 assert.equal(db.size,4)
 assert.equal(app.rides.length,4)
 assert.equal(JSON.parse(requests.at(-1).options.extraData).page,2)
 assert.equal(replies.length,0)
 console.log('403 stop and multi-page repeat sync passed')
+
+const website=new Client(true)
+replies.push(auth,JSON.stringify({code:200,data:{user_name:'测试',sex:0,height:163,weight:56,birthday:'1990-06-02'}}),
+  JSON.stringify({code:200,data:[{nid:42,name:'test'}]}),
+  JSON.stringify({code:200,data:{steps:[{path:[{lng:120,lat:36}]}]}}))
+await website.login('fixture','local-test')
+assert.equal(requests.at(-1).url,'https://www.onelap.cn/api/login')
+assert.match(requests.at(-1).options.header['Content-Type'],/multipart/)
+await website.userInfo()
+assert.equal(website.nickname,'测试')
+assert.equal(website.sex,'女')
+assert.equal(website.birthday,'1990-06-02')
+assert.equal((await website.roads())[0].nid,42)
+assert.equal((await website.road('42'))[0].path.length,1)
+assert.equal(requests.at(-1).url,'https://www.onelap.cn/api/road/detail/42')
+await assert.rejects(website.road('../'))
+website.clear()
+await assert.rejects(website.roads())
+import {roadPoint} from '../entry/src/main/ets/pages/RoadPoint.ts'
+const [lat,lng]=roadPoint(39.915,116.404).split(',').map(Number)
+assert.ok(Math.abs(lat-39.9073)<0.0002 && Math.abs(lng-116.3914)<0.0002)
+assert.throws(()=>roadPoint(NaN,0))
+console.log('Website profile, route list and BD-09 conversion passed')
