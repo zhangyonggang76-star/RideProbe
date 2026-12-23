@@ -267,9 +267,10 @@ struct Index {
       if (this.cloud.stature) this.stature=this.cloud.stature
       if (this.cloud.mass) this.mass=this.cloud.mass
       if(this.cloud.nickname || this.cloud.stature || this.cloud.mass) this.persist()
-      this.syncText='已登录。'+(this.cloud.stature && this.cloud.mass?'已更新身高和体重。':'未返回完整身高体重，缺失项保留本机值。')+'点同步读取骑行记录。'
+      this.syncText='已登录，准备读取骑行记录…'
     } catch { this.syncText=this.cloud.diagnostic || '登录未完成，请稍后重试。' }
     finally { this.syncing=false }
+    if (this.active && this.logged) await this.pull(false,true)
   }
   signOut() {
     this.cloud.clear()
@@ -280,13 +281,20 @@ struct Index {
     this.loginName=''
     this.lastAuto=0
   }
-  async pull(auto: boolean) {
+  async pull(auto: boolean, first:boolean=false) {
     let book=this.book
-    if (!book || !this.ready || !this.logged || this.syncing || this.saving) return
+    if (!this.logged || this.syncing) return
+    if (!book || !this.ready || this.saving) {
+      this.syncText='已登录，本机存储暂未就绪，请稍后点同步骑行记录。'
+      return
+    }
     if (auto && (!this.autoPull || Date.now()-this.lastAuto < 60000)) return
     this.lastAuto=Date.now()
     this.syncing=true
+    let prefix=first?'已登录 · ':auto?'连接后同步 · ':''
+    let saved=0
     let added: Ride[]=[]
+    let received=new Set<string>()
     let skipped=0
     let seen=new Set<string>()
     let processed=0
@@ -295,24 +303,33 @@ struct Index {
     for (let r of this.rides) keys.add(r.id)
     try {
       for (let page=1;page<=20;page++) {
-        this.syncText='正在读取第 '+page+' 页…'
+        this.syncText=prefix+'正在读取第 '+page+' 页，已保存 '+saved+' 条…'
         let batch=await this.cloud.list(page)
         if (!this.active || !this.logged) return
-        let before=seen.size
+        let before=received.size
         processed+=batch.length
         for (let activity of batch) {
+          if (!activity) { skipped++; continue }
+          let id=String(activity.id || activity.activity_id || '')
+          if (id) received.add(id)
+          if (id && keys.has('ol_'+id)) { seen.add('ol_'+id); continue }
           let r=summary(activity)
           if (!r && activity && repairs<6 && !auto) {
-            let id=String(activity.id || activity.activity_id || '')
             if (id && !keys.has('ol_'+id)) {
               repairs++
-              let detail=await this.cloud.detail(id)
-              if (detail.ridingRecord) {
-                let full=detail.ridingRecord
+              try {
+                let detail=await this.cloud.detail(id)
+                let full=detail.ridingRecord || detail
                 full.id=id
-                full.start_time=full.start_time || activity.start_time || activity.start_riding_time
+                full.start_time=activity.start_time || activity.start_riding_time || activity.created_at || full.start_time
                 full.name=activity.name || full.name
+                full.distance_km=full.distance_km || activity.distance_km
+                full.distance_m=full.distance_m || activity.total_distance || activity.totalDistance || activity.distance || activity.distance_m
+                full.time_seconds=full.time_seconds || activity.total_time || activity.totalTime || activity.time || activity.duration || activity.duration_s || activity.time_seconds
                 r=summary(full)
+              } catch {
+                if (this.cloud.expired || this.cloud.blocked || !this.active || !this.logged) throw new Error()
+                repairs=6
               }
             }
           }
@@ -322,34 +339,42 @@ struct Index {
           keys.add(r.id)
           added.push(r)
         }
-        if (!batch.length || !this.cloud.more || (this.cloud.total>0 && processed>=this.cloud.total) || seen.size===before || auto) break
+        if (!this.active || !this.logged) return
+        if (this.saving) { this.syncText=prefix+'本地写入中，请稍后重试。'; return }
+        if (added.length) {
+          this.cloud.diagnostic=''
+          for (let item of added) book.putSync(item.id,JSON.stringify(item))
+          await book.flush()
+          this.rides=this.sortRides(this.rides.concat(added))
+          this.listRevision++
+          saved+=added.length
+          added=[]
+        }
+        if (!batch.length || !this.cloud.more || (this.cloud.total>0 && received.size>=this.cloud.total) ||
+          (received.size===before && before>0) || auto || first || processed>=1000) break
       }
-      if (this.saving) { this.syncText='本地写入中，请稍后重试。'; return }
-      for (let item of added) book.putSync(item.id,JSON.stringify(item))
-      if (added.length) {
-        await book.flush()
-        this.rides=this.sortRides(this.rides.concat(added))
-        this.listRevision++
-      }
-      this.syncText=(auto?'连接后同步':'同步完成')+' · 新增 '+added.length+' 条，已存在 '+(seen.size-added.length)+' 条，跳过 '+skipped+' 条'
+      this.syncText=prefix+(first?'首批读取完成':'同步完成')+' · 新增 '+saved+' 条，已存在 '+(seen.size-saved)+' 条，跳过 '+skipped+' 条'+
+        (first && this.cloud.more?'。点同步骑行记录可继续读取历史。':'')
     } catch {
-      this.syncText=this.cloud.diagnostic || '同步未完成，请稍后重试。'
+      let reason=this.cloud.diagnostic || '同步中断，请检查网络和本机可用空间'
+      if (this.cloud.expired) { this.signOut(); prefix='' }
+      this.syncText=prefix+reason+(saved?'，已保存 '+saved+' 条':'')
     } finally { this.syncing=false }
   }
   @Builder
   accountView() {
     Column({space:14}) {
-      this.heading(this.logged?'顽鹿账号已登录':'顽鹿运动 · 实验性接入')
+      Text(this.logged?'顽鹿账号已登录':'顽鹿运动 · 实验性接入').fontSize(18).fontWeight(FontWeight.Bold).fontColor(this.tone.ink).width('100%')
       if (!this.logged) {
-        this.hint('仅使用自己的账号。此功能使用非官方适配的顽鹿网页接口。点击登录会通过 HTTPS 向 www.onelap.cn 发送账号及密码摘要。登录返回的昵称、身高和体重将更新本机资料。会话令牌仅保存在内存中。')
+        this.hint('仅使用自己的账号。此功能使用非官方适配的顽鹿网页接口。点击登录会通过 HTTPS 向 www.onelap.cn 发送账号及密码摘要。登录返回的昵称、身高和体重将更新本机资料。会话令牌仅保存在内存中。登录后自动同步最近一页骑行摘要到本机。')
         TextInput({text:this.loginName,placeholder:'顽鹿账号'}).fontColor(this.tone.ink).backgroundColor(this.tone.bg)
           .height(48).maxLength(160).onChange((v:string)=>{this.loginName=v})
         TextInput({text:this.secret,placeholder:'顽鹿密码'}).type(InputType.Password).enableAutoFill(false).showPasswordIcon(true)
           .fontColor(this.tone.ink).backgroundColor(this.tone.bg).height(48).maxLength(256).onChange((v:string)=>{this.secret=v})
-        Button(this.syncing?'正在登录…':'登录顽鹿').width('100%').backgroundColor(this.themeColor()).enabled(!this.syncing && !!this.loginName.trim() && !!this.secret)
+        Button(this.syncing?'正在登录…':'登录并同步').width('100%').backgroundColor(this.themeColor()).enabled(!this.syncing && !!this.loginName.trim() && !!this.secret)
           .onClick(()=>{this.signIn()})
       } else {
-        this.hint('仅从 otm.onelap.cn 读取账号已上传的骑行摘要。手动同步最多读取最近 1,000 条。摘要加入本机列表，退出登录后仍保留。')
+        this.hint('仅从 otm.onelap.cn 读取账号已上传的骑行摘要。手动同步最多读取 20 页（约 1,000 条）。摘要加入本机列表，退出登录后仍保留。')
         Button('同步骑行记录').width('100%').enabled(!this.syncing && !this.saving).backgroundColor(this.themeColor()).onClick(()=>{this.pull(false)})
         Row() {
           Text('连接码表后同步最近 50 条').fontColor(this.tone.ink).fontSize(15).layoutWeight(1)
@@ -358,7 +383,9 @@ struct Index {
         this.hint('仅本次登录生效。连接后读取云端，不会从码表存储中提取文件。记录按云端 ID 去重。')
         Button('退出账号').enabled(!this.syncing).fontColor(this.tone.blue).backgroundColor(this.tone.soft).onClick(()=>{this.signOut()})
       }
-      if (this.syncText) { this.hint(this.syncText) }
+      if (this.syncText) {
+        Text(this.syncText).fontSize(14).lineHeight(22).fontColor(this.tone.ink).width('100%')
+      }
     }.padding(18).backgroundColor(this.tone.card).borderRadius(22)
   }
   async exportFit() {
@@ -1321,7 +1348,7 @@ struct Index {
       this.line('软件设置','',()=>{this.go('settings')})
       this.line('隐私与存储','',()=>{this.go('privacy')})
       this.line('使用帮助','',()=>{this.go('help')})
-      this.line('关于骑行助手','v0.7.0',()=>{this.go('about')})
+      this.line('关于骑行助手','v0.7.1',()=>{this.go('about')})
     }.backgroundColor(this.tone.card).borderRadius(20)
   }
   async exportData() {
@@ -1409,7 +1436,7 @@ struct Index {
       this.hint('蓝牙通知计数不代表档位。换挡标记仅记录时间，不会发送变速指令。')
     } else {
       Image($r('app.media.bike')).width(76).height(76).borderRadius(20)
-      Text('RideProbe  0.7.0').fontSize(22).fontColor(this.tone.ink).fontWeight(FontWeight.Bold)
+      Text('RideProbe  0.7.1').fontSize(22).fontColor(this.tone.ink).fontWeight(FontWeight.Bold)
       this.hint('独立开发的鸿蒙骑行助手，与迈金和顽鹿无官方关联。')
       this.line('使用帮助','',()=>{this.go('help')})
       this.line('隐私与存储','',()=>{this.go('privacy')})
@@ -1484,7 +1511,7 @@ struct Index {
       Button('同步记录').backgroundColor(this.tone.card).fontColor(this.tone.ink).layoutWeight(1).onClick(()=>{this.go('account')})
       Button('添加设备').backgroundColor(this.themeColor()).fontColor(Color.White).layoutWeight(1).onClick(()=>{this.go('scan');this.scan()})
     }.width('100%')
-    if(this.syncText){this.hint(this.syncText)}
+    if(this.syncText){Text(this.syncText).fontSize(14).fontColor(this.tone.ink).width('100%')}
     this.heading('我的设备')
             if (!this.units.length) {
               Column({ space: 14 }) {

@@ -13,7 +13,7 @@ interface ProfileData {
   height_cm?: number
   weight_kg?: number
 }
-interface ReplyData extends ProfileData {
+interface ReplyData extends ProfileData, Activity {
   user?: ProfileData
   profile?: ProfileData
   userInfo?: ProfileData
@@ -35,7 +35,8 @@ interface Reply {
   message?: string
   msg?: string
   code: number
-  data?: ReplyData
+  data?: ReplyData | ReplyData[]
+  error?: string
 }
 
 export class Onelap {
@@ -56,11 +57,12 @@ export class Onelap {
     return this.failure(reason + (Number.isInteger(code) ? '（系统 ' + code + '）' : ''))
   }
   private rejection(status: number, reply: Reply, login: boolean): Error {
-    let msg = (String(reply.message || '') + ' ' + String(reply.msg || '')).slice(0,512)
+    let msg = (String(reply.message || '') + ' ' + String(reply.msg || reply.error || '')).slice(0,512)
     let code = Number(reply.code)
     let tag = '（HTTP ' + status + (Number.isInteger(code) && Math.abs(code)<100000000 ? '，业务 ' + code : '') + '）'
     let reason = login ? '顽鹿未接受登录，暂无法判断账号密码是否正确' : '顽鹿未返回骑行数据'
-    if (status >= 500) reason = '顽鹿服务暂时异常，请稍后重试'
+    if (code===-2 || /风控|risk.control/i.test(msg)) reason = '顽鹿限制了本次访问，请暂停重试并在官网确认账号状态'
+    else if (status >= 500) reason = '顽鹿服务暂时异常，请稍后重试'
     else if (status === 429 || /频繁|too many|限流/i.test(msg)) reason = '请求过于频繁，请稍后再试'
     else if (status >= 300 && status < 400) reason = '顽鹿要求跳转，请先在官网检查登录'
     else if (status === 404 || status === 405) reason = '顽鹿接口地址或请求方式可能已变更'
@@ -91,17 +93,32 @@ export class Onelap {
   private session: string = ''
   private active?: http.HttpRequest
   private generation: number = 0
+  expired: boolean = false
+  blocked: boolean = false
+  private async timed(req:http.HttpRequest,url:string,options:http.HttpRequestOptions):Promise<http.HttpResponse> {
+    let timer=-1
+    let deadline=new Promise<http.HttpResponse>((resolve,reject)=>{
+      timer=setTimeout(()=>{reject(new Error('timeout'))},25000)
+    })
+    try {
+      return await Promise.race([req.request(url,options),deadline])
+    } finally { clearTimeout(timer) }
+  }
   clear() {
     this.nickname=''
     this.stature=''
     this.mass=''
+    this.expired=false
+    this.blocked=false
     this.generation++
     this.session = ''
-    this.active?.destroy()
+    try { this.active?.destroy() } catch {}
     this.active = undefined
   }
   private async request(url: string, options: http.HttpRequestOptions): Promise<ReplyData> {
     this.diagnostic = ''
+    let version = this.generation
+    this.blocked=false
     let login = url === 'https://www.onelap.cn/api/login'
     let req = http.createHttp()
     this.active = req
@@ -113,10 +130,13 @@ export class Onelap {
       options.expectDataType = http.HttpDataType.STRING
       let res: http.HttpResponse
       try {
-        res = await req.request(url,options)
+        res = await this.timed(req,url,options)
       } catch (err) {
+        if (version!==this.generation) throw new Error()
+        if ((err as Error).message==='timeout') throw this.transportError(2300028)
         throw this.transportError(Number((err as BusinessError).code))
       }
+      if (version!==this.generation) throw new Error()
       let status = res.responseCode
       let result: Reply = {code:NaN}
       if (typeof res.result === 'string') {
@@ -125,17 +145,30 @@ export class Onelap {
           if (parsed && typeof parsed === 'object') result = parsed
         } catch {}
       }
+      let code=Number(result.code)
+      this.blocked=status===429 || status===403 || code===403 || code===-2 || /风控|risk.control/i.test(String(result.msg || result.message || result.error || ''))
+      if (!login && (status===401 || code===401)) {
+        this.expired=true
+        this.session=''
+      }
       if (status !== 200 || ![0,200].includes(Number(result.code)) || !result.data) {
         if (status === 200 && !Number.isFinite(Number(result.code)) && !result.msg && !result.message) {
           throw this.failure('服务器已响应，但返回格式异常。请检查网络登录页或反馈接口变化（HTTP 200）')
         }
         throw this.rejection(status,result,login)
       }
-      return result.data
+      let data=result.data
+      if (Array.isArray(data)) {
+        if (!login || data.length!==1 || !data[0] || typeof data[0]!=='object') {
+          throw this.failure(login?'顽鹿未返回唯一登录会话，请在官网检查账号验证要求':'骑行数据结构异常，请稍后重试')
+        }
+        return data[0]
+      }
+      return data
     } finally {
       if (this.active === req) {
         this.active = undefined
-        req.destroy()
+        try { req.destroy() } catch {}
       }
     }
   }
@@ -143,6 +176,20 @@ export class Onelap {
     this.clear()
     this.diagnostic = ''
     let generation = this.generation
+    let timer=-1
+    let deadline=new Promise<void>((resolve,reject)=>{
+      timer=setTimeout(()=>{
+        if (generation===this.generation) {
+          this.clear()
+          reject(this.failure('登录超过 30 秒，请切换网络后重试'))
+        } else reject(new Error())
+      },30000)
+    })
+    try {
+      await Promise.race([this.authenticate(account,password,generation),deadline])
+    } finally { clearTimeout(timer) }
+  }
+  private async authenticate(account:string,password:string,generation:number):Promise<void> {
     // Website compatibility only. Do not persist the digest or log requests.
 
     let digest = ''
@@ -165,7 +212,7 @@ export class Onelap {
       extraData:body
     })
     if (generation!==this.generation) throw new Error()
-    if (typeof data.token !== 'string' || !data.token.trim()) throw this.failure('顽鹿响应缺少会话令牌，请在官网检查验证要求')
+    if (typeof data.token !== 'string' || !data.token.trim() || /[\r\n]/.test(data.token)) throw this.failure('顽鹿响应缺少会话令牌，请在官网检查验证要求')
     this.session = data.token.trim()
     this.profile(data)
   }
@@ -176,8 +223,8 @@ export class Onelap {
       header:{'Authorization':this.session,'Content-Type':'application/json','Accept':'application/json'},
       extraData:JSON.stringify({page:page,limit:50})
     })
-    if (!Array.isArray(data.list)) throw new Error()
-    this.total=Number(data.total || data.count || data.pagination?.total || 0)
+    if (!Array.isArray(data.list)) throw this.failure('已登录，但响应中缺少骑行列表。请稍后重试。')
+    this.total=Math.max(Number(data.total)||0,Number(data.count)||0,Number(data.pagination?.total)||0)
     this.more=data.pagination?.has_more !== false
     return data.list
   }

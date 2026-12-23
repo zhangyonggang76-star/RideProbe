@@ -16,7 +16,7 @@ const http = {
   createHttp: () => ({
     async request(url, options) {
       requests.push({url, options})
-      const reply=replies.shift()
+      const reply=await replies.shift()
       if (reply instanceof Error) throw reply
       return typeof reply==='string' ? {responseCode:200,result:reply} : reply
     },
@@ -74,3 +74,48 @@ replies.push('{"code":200,"data":{"token":"test","height":999,"weight":0}}')
 await client.login('fixture','local-test')
 assert.equal(client.mass+client.stature,'')
 console.log('Profile fields, unit conversion and missing values passed')
+
+import {summary} from '../entry/src/main/ets/pages/Cloud.ts'
+import {validRide} from '../entry/src/main/ets/pages/Rides.ts'
+const view=readFileSync(new URL('../entry/src/main/ets/pages/Index.ets',import.meta.url),'utf8')
+const methods=view.slice(view.indexOf('  async signIn()'),view.indexOf('  @Builder',view.indexOf('  async pull(')))
+const View=new Function('summary','validRide',stripTypeScriptTypes('class View {\n'+methods+'\n}')+';return View')(summary,validRide)
+const db=new Map()
+const app=Object.assign(new View(),{active:true,ready:true,loginName:'fixture',secret:'local-test',
+  cloud:client,rides:[],listRevision:0,sortRides:rows=>rows,persist(){},
+  book:{putSync:(id,raw)=>db.set(id,JSON.parse(raw)),async flush(){}}})
+const first={id:'ride1',start_time:1704067200,total_distance:12000,total_time:1800}
+const page=(list,more)=>JSON.stringify({code:200,data:{list,pagination:{has_more:more}}})
+const auth=JSON.stringify({code:0,data:[{token:'array-fixture',user_info:{nickname:'测试骑友'}}]})
+replies.push(auth,page([first],true))
+await app.signIn()
+assert.equal(app.logged,true)
+assert.equal(app.nick,'测试骑友')
+assert.equal(app.syncing,false)
+assert.equal(requests.at(-1).options.header.Authorization,'array-fixture')
+assert.equal(db.get('ol_ride1').km,12)
+assert.match(app.syncText,/首批读取完成/)
+replies.push(page([first],true),page([{...first,id:'ride2',total_time:0}],true),
+  '{"code":200,"data":{"ridingRecord":{"id":999,"total_time":1200}}}',{responseCode:503,result:'{}'})
+await app.pull(false)
+assert.equal(db.size,2)
+assert.equal(db.get('ol_ride2').minutes,20)
+assert.match(app.syncText,/已保存 1 条/)
+assert.equal(app.rides.length,2)
+replies.push('{"code":401,"data":{}}')
+await app.pull(false)
+assert.equal(app.logged,false)
+assert.match(app.syncText,/重新登录/)
+for(const data of [[],[{}],[{token:'a'},{token:'b'}]]){
+  replies.push(JSON.stringify({code:0,data}))
+  await assert.rejects(client.login('fixture','local-test'))
+}
+const originalTimeout=globalThis.setTimeout
+try {
+  globalThis.setTimeout=(fn,ms)=>originalTimeout(fn,ms===25000?5:100)
+  replies.push(new Promise(()=>{}))
+  await assert.rejects(client.login('fixture','local-test'),/超时/)
+  await assert.rejects(client.list(1))
+} finally {globalThis.setTimeout=originalTimeout}
+assert.equal(replies.length,0)
+console.log('Array login, first sync, dedup, detail merge, partial save, expiry and timeout passed')
