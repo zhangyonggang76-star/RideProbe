@@ -378,6 +378,57 @@ export class Onelap {
     return this.readCloud('https://u.onelap.cn/api/otm/ride_record/analysis/'+id,{
       method:http.RequestMethod.GET,header:{'Authorization':this.session,'Accept':'application/json'}})
   }
+  private async submitOnce(path:string,body:string|ArrayBuffer,mime:string) {
+    if(!this.session || this.blocked || this.expired) throw new Error()
+    let url=this.site+path
+    let header=this.headers(url)
+    header['Content-Type']=mime
+    let req=http.createHttp()
+    let generation=this.generation
+    this.active=req
+    try {
+      let res=await this.timed(req,url,{method:http.RequestMethod.POST,header:header,extraData:body,
+        usingCache:false,connectTimeout:10000,readTimeout:20000,maxRedirects:0,expectDataType:http.HttpDataType.STRING})
+      if(generation!==this.generation || res.responseCode!==200 || typeof res.result!=='string') throw new Error()
+      let reply=JSON.parse(res.result) as Reply
+      if(reply.code!==200 && reply.code!==0) throw new Error()
+    } finally {
+      if(this.active===req){this.active=undefined;req.destroy()}
+    }
+  }
+  async updateProfile(name:string,height:number,weight:number,birth:string) {
+    if(this.site!=='https://www.onelap.cn' || !name.trim() || !birth || !(height>=50 && height<=230 && weight>=30 && weight<=200)) throw new Error()
+    let date=new Date(birth+'T00:00:00')
+    if(!Number.isFinite(date.getTime())) throw new Error()
+    await this.submitOnce('/api/changeinfo',JSON.stringify({user_name:name,height:height,weight:weight,birthday:Math.floor(date.getTime()/1000)}),'application/json')
+    await this.userInfo()
+    if(this.nickname!==name || Number(this.stature)!==height || Number(this.mass)!==weight || this.birthday!==birth) throw new Error()
+  }
+  async uploadFit(data:ArrayBuffer) {
+    if(this.site!=='https://u.onelap.cn' || data.byteLength>8388608 || data.byteLength<14 || new DataView(data).getUint32(8)!==0x2e464954) throw new Error()
+    let boundary='----RideProbeFIT'+Date.now().toString(16)
+    let enc=new util.TextEncoder()
+    let start=enc.encodeInto('--'+boundary+'\r\nContent-Disposition: form-data; name="jilu"; filename="activity.fit"\r\nContent-Type: application/octet-stream\r\n\r\n')
+    let end=enc.encodeInto('\r\n--'+boundary+'--\r\n')
+    let body=new Uint8Array(start.length+data.byteLength+end.length)
+    body.set(start)
+    body.set(new Uint8Array(data),start.length)
+    body.set(end,start.length+data.byteLength)
+    await this.submitOnce('/api/otm/ride_record/upload/fit',body.buffer,'multipart/form-data; boundary='+boundary)
+  }
+  async statistics(id:string):Promise<Activity> {
+    let d=await this.detail(id)
+    let r=d.ridingRecord || d
+    let end=Number(r.totalTime || r.total_time || r.time)
+    if(end>0 && end<=31536000) {
+      try {
+        let part=await this.readCloud(this.site+'/api/otm/ride_record/analysis',{method:http.RequestMethod.POST,
+          extraData:JSON.stringify({rid:id,is_cal:true,start_time:0,end_time:end})})
+        if(part.coasting_time!=null && Number(part.coasting_time)>=0 && Number(part.coasting_time)<=end) r.coasting_time=Number(part.coasting_time)
+      } catch { if(this.blocked || this.expired) throw new Error() }
+    }
+    return r
+  }
   async fit(id:string): Promise<ArrayBuffer> {
     let data = await this.detail(id)
     let reference = data.fitUrl || data.fit_url || data.ridingRecord?.fitUrl || data.ridingRecord?.fit_url

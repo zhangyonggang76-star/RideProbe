@@ -7,6 +7,7 @@ export class RouteData {
   id:string=''
   name:string=''
   coordinateVersion:number=1
+  stops:string[]=[]
   favorite:boolean=false
   points:string[]=[]
 }

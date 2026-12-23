@@ -1,3 +1,4 @@
+import { RoadGraph } from './Routing'
 import { roadPoint } from './RoadPoint'
 import { GearReader } from './Gears'
 import { RouteShelf, RouteData, writeRoute } from './RouteShelf'
@@ -17,7 +18,7 @@ import { uiMaterial } from '@kit.ArkUI'
 
 import { fileIo as fs, picker } from '@kit.CoreFileKit'
 import { util } from '@kit.ArkTS'
-import { RideDetail, Lap, clockTime, Ride, Stats, Week, Palette, filterPeriod, day, duration, validRide, fromFit, fromGpx } from './Rides'
+import { analyze, RideDetail, Lap, clockTime, Ride, Stats, Week, Palette, filterPeriod, day, duration, validRide, fromFit, fromGpx } from './Rides'
 
 @Observed
 class Unit {
@@ -281,7 +282,43 @@ struct Index {
     this.mapView=view
     this.fullMap=true
   }
+  @State stops:string[]=[]
+  @State modeStop:number=0
+  @State routing:boolean=true
+  private graph?:RoadGraph
+  private async recalculate(stops:string[]) {
+    if(this.loading) return
+    if(stops.length>24){this.notice('途经点已满','一条路线最多可选 24 个位置。');return}
+    this.loading=true
+    try {
+      let result=stops.slice()
+      if(stops.length>1) {
+        this.routeHint='正在沿道路规划…'
+        let ctx=this.getUIContext().getHostContext() as common.UIAbilityContext
+        if(!this.graph) this.graph=new RoadGraph(await ctx.resourceManager.getRawFileContent('roads.bin'))
+        result=await this.graph.path(stops)
+      }
+      if(this.selected!=='plan') return
+      this.stops=stops
+      this.points=result
+      this.reversePlan=false
+      this.modeStop=stops.length<1?0:stops.length===1?1:2
+      this.updatePlan()
+      if(result.length>1) this.routeHint='已沿路规划 · '+(stops.length-2)+' 个途经点'
+    } catch (err) {
+      this.routeHint=(err as Error).message || '规划未完成，请重选位置'
+      this.notice('规划未完成',this.routeHint)
+    } finally {this.loading=false}
+  }
   private addMapPoint(p:string) {
+    if(this.routing) {
+      let next=this.stops.slice()
+      if(!next.length || !this.modeStop) next[0]=p
+      else if(next.length===1 || this.modeStop===1) next[Math.max(1,next.length-1)]=p
+      else next.splice(next.length-1,0,p)
+      this.recalculate(next)
+      return
+    }
     if(this.points.length>=80000 || this.loading) return
     if(this.reversePlan) this.points.reverse()
     this.reversePlan=false
@@ -520,13 +557,30 @@ struct Index {
           this.storeDetail(id,d)
           if(this.current.id===id) this.detail=d
         }
+        let info=JSON.parse(fs.readTextSync(this.extraPath(id))) as RideDetail
+        let row=this.rides.find((v:Ride)=>v.id===id)
+        if(row && (!info.analyzed || info.coast<0)) {
+          this.syncText='读取训练分析 '+(complete+failed+1)+' / '+ids.length
+          let values=await this.cloud.statistics(id.slice(3))
+          if(!this.logged || !this.active) return
+          analyze(info,values)
+          this.storeDetail(id,info)
+        }
+        if(row && info.ascent>0 && info.ascent!==row.climb && this.book) {
+          row.climb=info.ascent
+          this.book.putSync(id,JSON.stringify(row))
+          await this.book.flush()
+          this.rides=this.rides.slice()
+          this.listRevision++
+        }
+        if(this.current.id===id) this.detail=info
         complete++
       } catch {
         if(this.cloud.blocked || this.cloud.expired) throw new Error()
         failed++
       }
     }
-    this.extraSync='原始 FIT 与详情 '+complete+' / '+ids.length+(failed?' · '+failed+' 条待补齐':'')
+    this.extraSync='原始 FIT 与分析 '+complete+' / '+ids.length+(failed?' · '+failed+' 条待补齐':'')
     if(auto || !this.logged || !this.active) return
     this.syncText='正在同步我的路线…'
     try {
@@ -610,6 +664,9 @@ struct Index {
     this.routeId=data.id
     this.routeName=data.name
     this.favorite=data.favorite
+    this.stops=data.stops || []
+    this.routing=!data.points.length || this.stops.length>1
+    this.modeStop=this.stops.length>1?2:0
     this.points=data.points.slice()
     this.reversePlan=false
     this.mapKey++
@@ -624,6 +681,7 @@ struct Index {
       data.id=copy || !this.routeId ? String(Date.now()) : this.routeId
       data.name=this.routeName.trim() || '骑行路线 '+day(new Date())
       data.favorite=copy?false:this.favorite
+      data.stops=this.stops.slice()
       data.points=this.reversePlan?this.points.slice().reverse():this.points.slice()
       writeRoute(ctx.filesDir,data)
       this.routeId=data.id
@@ -701,6 +759,8 @@ struct Index {
     this.routeId=''
     this.routeName=this.current.title
     this.favorite=false
+    this.stops=[]
+    this.routing=false
     this.points=pts
     this.reversePlan=false
     this.updatePlan()
@@ -711,27 +771,53 @@ struct Index {
   planView() {
     TextInput({text:this.routeName,placeholder:'路线名称'}).maxLength(48).fontColor(this.tone.ink)
       .backgroundColor(this.tone.card).onChange((value:string)=>{this.routeName=value})
-    this.hint('青岛及周边底图已内置。单指拖动、双指缩放，点全屏展开地图。将十字准星移到目标位置，按顺序添加路线点。也可以导入 GPX。')
+    if(this.routing) {
+      Row({space:6}) {
+        ForEach(['起点','终点','途经点'],(label:string,i:number)=>{
+          Button(label).layoutWeight(1).fontSize(14).enabled(!this.loading && this.stops.length>=i)
+            .backgroundColor(i===this.modeStop?this.tone.blue:this.tone.card)
+            .fontColor(i===this.modeStop?Color.White:this.tone.ink).onClick(()=>{this.modeStop=i})
+        })
+      }.width('100%')
+      this.hint('点地图或搜索定位后添加。起终点选好后，再点地图可插入途经点。青岛离线路网仅供规划，请核对通行限制。')
+    } else {this.hint('原轨迹模式 · 新增点按直线连接。清空后可沿路规划。')}
     ForEach([this.mapKey],(key:number)=>{
       TrackMap({editing:true,revision:this.planRevision,readPlan:()=>planSamples(this.points,this.reversePlan),
         toggleFull:(v:Viewport | undefined)=>{this.expandMap(v)},addPoint:(p:string)=>{this.addMapPoint(p)}})
     },(key:number)=>String(key))
     Column({space:12}) {
+      if(this.routing && this.stops.length>0) {
+        ForEach(this.stops,(pt:string,i:number)=>{
+          Row({space:8}) {
+            Text(i===0?'起点':i===this.stops.length-1?'终点':'途经 '+i).fontColor(this.tone.blue).fontSize(14)
+            Text(pt.split(',').map((n:string)=>Number(n).toFixed(5)).join('  ')).fontColor(this.tone.muted).fontSize(13).layoutWeight(1)
+            Button('移除').height(30).fontSize(12).backgroundColor(this.tone.soft).fontColor(this.tone.blue)
+              .enabled(!this.loading).onClick(()=>{let next=this.stops.slice();next.splice(i,1);this.recalculate(next)})
+          }.width('100%')
+        },(pt:string,i:number)=>String(i)+pt+this.stops.length)
+      }
       Text(this.planSize+' 个路线点  ·  绿起红终').fontColor(this.tone.ink).width('100%')
       Row({space:6}) {
-        Button('撤销末点').fontSize(14).layoutWeight(1).enabled(this.planSize>0 && !this.loading).onClick(()=>{
+        Button(this.stops.length>2?'撤销途经点':'撤销末点').fontSize(14).layoutWeight(1).enabled(this.planSize>0 && !this.loading).onClick(()=>{
+          if(this.routing) {
+            let next=this.stops.slice()
+            next.splice(next.length>2?next.length-2:next.length-1,1)
+            this.recalculate(next)
+            return
+          }
           if(this.reversePlan) this.points.shift()
           else this.points.pop()
           this.updatePlan()
         })
         Button('反向').fontSize(14).layoutWeight(1).enabled(this.planSize>1 && !this.loading).onClick(()=>{
+          if(this.routing){this.recalculate(this.stops.slice().reverse());return}
           this.reversePlan=!this.reversePlan
           this.updatePlan()
         })
         Button('清空').fontSize(14).layoutWeight(1).enabled(this.planSize>0 && !this.loading).onClick(()=>{
           this.getUIContext().showAlertDialog({title:'清空当前路线？',message:'请先导出需要保留的路线。',
             primaryButton:{value:'取消',action:()=>{}},secondaryButton:{value:'清空',action:()=>{
-              this.points=[];this.reversePlan=false;this.updatePlan()
+              this.stops=[];this.modeStop=0;this.routing=true;this.points=[];this.reversePlan=false;this.updatePlan()
             }}})
         })
       }.width('100%')
@@ -748,7 +834,7 @@ struct Index {
       Button('导出路线 GPX').backgroundColor(this.themeColor()).width('100%').enabled(this.planSize>1 && !this.loading).onClick(()=>{this.savePlan()})
       if (this.routeHint) {Text(this.routeHint).fontColor(this.tone.muted).fontSize(14)}
     }.padding(14).backgroundColor(this.tone.card).borderRadius(20)
-    this.hint('请在退出前保存路线。相邻点直线相连，不自动沿路规划。导出为单段坐标轨迹，不保留时间、海拔或提示点。请核对通行条件，再通过顽鹿运动导入并发送至 C506 SE。')
+    this.hint('请在退出前保存路线。规划点会吸附到附近道路。离线数据可能缺少临时封路和转弯限制。导出为单段坐标轨迹，不保留时间、海拔或提示点。请核对通行条件，再通过顽鹿运动导入并发送至 C506 SE。')
   }
   @Builder
   adjustView() {
@@ -1086,6 +1172,7 @@ struct Index {
   @State listRevision: number = 0
   @State section: number = 0
   @State detail: RideDetail = new RideDetail()
+  private pendingFit?:ArrayBuffer
   private pendingDetail?: RideDetail
   private dataScroll: Scroller = new Scroller()
 
@@ -1193,6 +1280,7 @@ struct Index {
     if (this.saving || !this.ready || !this.book) return
     this.saving = true
     try {
+      if (!remove && this.pendingFit) this.saveOriginal(r.id,this.pendingFit)
       if (!remove && this.pendingDetail) this.storeDetail(r.id,this.pendingDetail)
       if (remove) {
         let path=this.extraPath(r.id)
@@ -1205,6 +1293,7 @@ struct Index {
       let rows = this.rides.filter((v: Ride) => v.id !== r.id)
       if (!remove) rows.push(r)
       this.rides = this.sortRides(rows)
+      this.pendingFit=undefined
       this.pendingDetail=undefined
       this.filterData(0)
       this.root(1)
@@ -1213,6 +1302,7 @@ struct Index {
     finally { this.saving = false }
   }
   startForm(r?: Ride) {
+    this.pendingFit=undefined
     this.pendingDetail=r?.detail
     this.current = r || {id:'',title:'骑行',date:day(new Date()),minutes:0,km:0,climb:0,note:''}
     this.fields = [this.current.title,this.current.date,r ? String(r.km) : '',r ? String(r.minutes) : '',String(this.current.climb),this.current.note]
@@ -1228,6 +1318,7 @@ struct Index {
       let uris = await pick.select({maxSelectNumber:1,fileSuffixFilters:fit?['FIT|.fit']:['GPX|.gpx']})
       if (!uris.length || ((patch ? this.selected!=='ride' : this.selected !== 'add' && this.selected !== 'sync'))) return
       let file = await fs.open(uris[0],fs.OpenMode.READ_ONLY)
+      let source:ArrayBuffer|undefined=undefined
       let parsed: Ride | undefined = undefined
       try {
         let size = (await fs.stat(file.fd)).size
@@ -1235,6 +1326,7 @@ struct Index {
         let data = new ArrayBuffer(size)
         let n = await fs.read(file.fd,data)
         if (n !== size) throw new Error()
+        if(fit) source=data
         parsed = fit ? fromFit(data) : fromGpx(util.TextDecoder.create('utf-8').decodeToString(new Uint8Array(data)))
       } finally { await fs.close(file) }
       if ((patch ? this.selected!=='ride' : this.selected !== 'add' && this.selected !== 'sync')) return
@@ -1246,6 +1338,7 @@ struct Index {
           this.notice('文件不匹配','请选择同一天、里程与时长相符的原始骑行文件。')
           return
         }
+        if(source && !originalId.startsWith('ol_')) this.saveOriginal(originalId,source)
         this.storeDetail(originalId,r.detail)
         this.detail=r.detail
         this.section=0
@@ -1253,6 +1346,7 @@ struct Index {
         return
       }
       this.startForm(r)
+      this.pendingFit=source
       if (this.rides.some((v: Ride)=>v.date===r.date && v.km===r.km && v.minutes===r.minutes)) {
         this.error = '已有同日、同里程、同时长记录，请确认是否重复。'
       }
@@ -1260,12 +1354,57 @@ struct Index {
       this.error = fit ? '请选择 8 MB 以内、校验完整且含骑行摘要的 FIT。' : '请选择 8 MB 以内、包含时间和坐标的 GPX。' }
     finally { this.loading = false }
   }
-  submit() {
+  private async sendRide(id:string) {
+    if(!this.logged || this.syncing || !this.local || id.startsWith('ol_')) return
+    this.syncing=true
+    try {
+      let data=this.original(id)
+      let r=fromFit(data)
+      if(this.local.getSync('sent_'+id,false) || this.rides.some((v:Ride)=>v.id.startsWith('ol_') && v.date===r.date && Math.abs(v.km-r.km)<0.02)) {
+        this.notice('可能重复','该记录已上传或云端有同日同里程的骑行，已停止上传。')
+        return
+      }
+      await this.cloud.uploadFit(data)
+      this.local.putSync('sent_'+id,true)
+      await this.local.flush()
+      this.notice('平台已接收','请在训练平台核对处理结果。')
+    } catch { this.notice('未确认上传','请先到顽鹿训练平台检查是否已收到，避免重复提交。') }
+    finally { this.syncing=false }
+  }
+  private async pushProfile(f:string[]) {
+    if(this.syncing || !this.logged || this.saving) return
+    this.syncing=true
+    try {
+      await this.website.updateProfile(f[0].trim(),Number(f[1]),Number(f[2]),f[4])
+      this.nick=this.website.nickname
+      this.stature=this.website.stature
+      this.mass=this.website.mass
+      this.birth=this.website.birthday
+      this.goal=f[3]
+      this.persist()
+      if(this.selected==='profile')this.back()
+      this.notice('资料已同步','已回读官网资料并核对。')
+    } catch {this.notice('资料更新未确认','请核对官网资料及身高、体重范围。未自动重试。')}
+    finally {this.syncing=false}
+  }
+  submit(cloudWrite:boolean=false) {
     let f = this.fields
     if (this.selected === 'profile') {
       if (!f[0].trim() || (f[1] && !(Number(f[1]) >= 50 && Number(f[1]) <= 260)) ||
         (f[2] && !(Number(f[2]) >= 10 && Number(f[2]) <= 500)) || !(Number(f[3]) > 0 && Number(f[3]) <= 50000)) {
         this.error = '请填写昵称和月目标，并检查身高、体重是否合理。'
+        return
+      }
+      if(cloudWrite) {
+        let date=new Date(f[4]+'T12:00:00')
+        if(!this.logged || !(Number(f[1])>=50 && Number(f[1])<=230 && Number(f[2])>=30 && Number(f[2])<=200) ||
+          !Number.isFinite(date.getTime()) || day(date)!==f[4] || f[4]>day(new Date())) {
+          this.error='请核对生日、身高（50–230 cm）和体重（30–200 kg）'
+          return
+        }
+        let draft=f.slice()
+        this.getUIContext().showAlertDialog({title:'同步到顽鹿官网？',message:'更新昵称、身高、体重和生日。月目标仅保存在本机。',
+          primaryButton:{value:'取消',action:()=>{}},secondaryButton:{value:'同步',action:()=>{this.pushProfile(draft)}}})
         return
       }
       this.nick = f[0].trim()
@@ -1460,7 +1599,7 @@ struct Index {
     if(prev.every((r:Ride)=>r.km<this.current.km)) result.push('最远里程   '+this.dist(this.current.km)+' '+this.unit())
     if(prev.every((r:Ride)=>r.minutes<this.current.minutes)) result.push('最长骑行   '+clockTime(this.current.minutes*60))
     if(prev.every((r:Ride)=>r.climb<this.current.climb)) result.push('最高爬升   '+this.current.climb+' m')
-    if(prev.every((r:Ride)=>r.km/r.minutes<this.current.km/this.current.minutes)) result.push('最快均速   '+this.dist(this.current.km*60/this.current.minutes)+' '+this.unit()+'/h')
+    if(prev.every((r:Ride)=>r.km/r.minutes<this.current.km/this.current.minutes)) result.push('最快均速   '+this.dist(this.detail.average || this.current.km*60/this.current.minutes)+' '+this.unit()+'/h')
     return result
   }
   @Builder
@@ -1488,20 +1627,41 @@ struct Index {
       Divider().color(this.tone.soft)
       Row() {
         this.metric('最高速度 '+this.unit()+'/h',this.detail.topSpeed?this.dist(this.detail.topSpeed):'—')
-        this.metric('骑行时长',clockTime(this.current.minutes*60))
+        this.metric('骑行时长',this.detail.coast>=0?clockTime(this.detail.elapsed-this.detail.coast):clockTime(this.current.minutes*60))
         this.metric('消耗 kcal',this.recorded(this.detail.calories))
       }.width('100%')
       Row() {
-        this.metric('均速 '+this.unit()+'/h',this.dist(this.current.km*60/this.current.minutes))
+        this.metric('均速 '+this.unit()+'/h',this.dist(this.detail.average || this.current.km*60/this.current.minutes))
         this.metric('总时长',this.detail.elapsed?clockTime(this.detail.elapsed):'—')
         this.metric('爬升 m',String(this.current.climb))
       }.width('100%')
       Row() {
-        this.metric('平均功率 W',this.recorded(this.detail.watts))
+        this.metric('平均功率 AP · W',this.detail.analyzed?String(Math.round(this.detail.watts)):this.recorded(this.detail.watts))
         this.metric('平均心率 bpm',this.recorded(this.detail.hr))
-        this.metric('平均踏频 rpm',this.recorded(this.detail.cadence))
+        this.metric('平均踏频 rpm',this.detail.analyzed?String(Math.round(this.detail.cadence)):this.recorded(this.detail.cadence))
       }.width('100%')
     }.padding(16).width('100%').backgroundColor(this.tone.card).borderRadius(20)
+    if(this.detail.analyzed) {
+      Column({space:16}) {
+        this.heading('行程与训练负荷')
+        Row() {
+          this.metric('滑行时长',this.detail.coast>=0?clockTime(this.detail.coast):'—')
+          this.metric('滑行占比',this.detail.coast>=0 && this.detail.elapsed?Math.round(this.detail.coast*100/this.detail.elapsed)+'%':'—')
+          this.metric('计时时长',this.detail.timer?clockTime(this.detail.timer):'—')
+        }.width('100%')
+        Row() {
+          this.metric('负荷 TSS',this.detail.stress>=0?String(Math.round(this.detail.stress)):'—')
+          this.metric('强度 IF',this.detail.intensity>=0?this.detail.intensity.toFixed(2):'—')
+          this.metric('做功 kJ',this.detail.work>=0?String(Math.round(this.detail.work)):'—')
+        }.width('100%')
+        Row() {
+          this.metric('NP · W',String(Math.round(this.detail.powerNP)))
+          this.metric('FTP · W',this.recorded(this.detail.ftp))
+          this.metric('效率 W/bpm',this.detail.hr?(this.detail.powerNP/this.detail.hr).toFixed(2):'—')
+        }.width('100%')
+        this.hint('骑行时长按总时长减滑行统计。没有传感器采样时，平台功率统计可能为 0。')
+      }.padding(16).width('100%').backgroundColor(this.tone.card).borderRadius(20)
+    }
     if(this.best().length) {
       Column({space:14}) {
         this.heading('本次最佳')
@@ -1545,9 +1705,9 @@ struct Index {
           this.metric('下降 m',this.recorded(this.detail.descent))
         }.width('100%')
         Row() {
-          this.metric('均速 '+this.unit()+'/h',this.dist(this.current.km*60/this.current.minutes))
+          this.metric('均速 '+this.unit()+'/h',this.dist(this.detail.average || this.current.km*60/this.current.minutes))
           this.metric('最高 '+this.unit()+'/h',this.detail.topSpeed?this.dist(this.detail.topSpeed):'—')
-          this.metric('暂停时间',this.detail.elapsed?clockTime(Math.max(0,this.detail.elapsed-this.current.minutes*60)):'—')
+          this.metric('暂停时间',this.detail.elapsed?clockTime(Math.max(0,this.detail.elapsed-(this.detail.timer || this.current.minutes*60))):'—')
         }.width('100%')
         this.heading('心率与踏频')
         Row() {
@@ -1555,7 +1715,7 @@ struct Index {
           this.metric('最大心率 bpm',this.recorded(this.detail.maxHr))
         }.width('100%')
         Row() {
-          this.metric('平均踏频 rpm',this.recorded(this.detail.cadence))
+          this.metric('平均踏频 rpm',this.detail.analyzed?String(Math.round(this.detail.cadence)):this.recorded(this.detail.cadence))
           this.metric('最大踏频 rpm',this.recorded(this.detail.maxCadence))
         }.width('100%')
         this.heading('功率')
@@ -1599,6 +1759,15 @@ struct Index {
         .backgroundColor(this.tone.card).enabled(!this.syncing).onClick(()=>{if(this.logged || this.hasOriginal(this.current.id))this.exportFit();else this.go('account')})
       this.hint('导出的原始文件可能包含位置或心率数据。本机编辑和删除不会修改云端记录。')
     }
+    if(!this.current.id.startsWith('ol_') && this.hasOriginal(this.current.id)) {
+      Button(this.logged?'上传原始 FIT 到顽鹿':'登录后上传 FIT').width('100%').enabled(!this.syncing)
+        .onClick(()=>{
+          if(!this.logged){this.go('account');return}
+          let id=this.current.id
+          this.getUIContext().showAlertDialog({title:'上传这次骑行？',message:'将原始 FIT（包括轨迹、健康数据及设备信息）发送到当前顽鹿训练账号。不会上传本机编辑内容。',
+            primaryButton:{value:'取消',action:()=>{}},secondaryButton:{value:'上传',action:()=>{this.sendRide(id)}}})
+        })
+    }
     Button('编辑记录').width('100%').backgroundColor(this.themeColor()).onClick(()=>{this.startForm(this.current)})
     Button('删除记录').enabled(!this.saving).fontColor('#E44C5F').backgroundColor(this.tone.card).onClick(()=>{
       this.getUIContext().showAlertDialog({title:'删除这次骑行？',message:'本机记录删除后无法恢复。',
@@ -1606,7 +1775,7 @@ struct Index {
     })
   }
   editProfile() {
-    this.fields=[this.nick || '骑行者',this.stature,this.mass,this.goal]
+    this.fields=[this.nick || '骑行者',this.stature,this.mass,this.goal,this.birth]
     this.go('profile')
   }
   @Builder
@@ -1625,7 +1794,11 @@ struct Index {
       this.inputRow(1,'身高 / cm','选填',true,6)
       this.inputRow(2,'体重 / kg','选填',true,6)
       this.inputRow(3,'每月里程目标 / km','100',true,7)
-      this.hint('资料仅保存在本机。')
+      if(this.logged) {
+        this.inputRow(4,'生日 · 仅随官网同步更新','YYYY-MM-DD',false,10)
+        Button('保存并同步到顽鹿').width('100%').enabled(!this.syncing && !this.saving).onClick(()=>{this.submit(true)})
+      }
+      this.hint('本机保存仅更新昵称、身高、体重与月目标。官网同步需登录。')
     } else {
       this.inputRow(0,'骑行名称','例如 周末骑行',false,50)
       this.inputRow(1,'日期','YYYY-MM-DD',false,10)
@@ -1635,7 +1808,7 @@ struct Index {
       this.inputRow(5,'备注','选填',false,300)
     }
     if (this.error) { Text(this.error).fontColor('#DB5346').fontSize(14) }
-    Button(this.saving?'保存中…':'保存').width('100%').height(48).backgroundColor(this.themeColor()).enabled(!this.saving)
+    Button(this.saving?'保存中…':this.selected==='profile'?'仅保存到本机':'保存').width('100%').height(48).backgroundColor(this.themeColor()).enabled(!this.saving && !this.syncing)
       .onClick(()=>{this.submit()})
   }
   @Builder
@@ -1670,7 +1843,7 @@ struct Index {
       this.line('软件设置','',()=>{this.go('settings')})
       this.line('隐私与存储','',()=>{this.go('privacy')})
       this.line('使用帮助','',()=>{this.go('help')})
-      this.line('关于骑行助手','v0.8.2',()=>{this.go('about')})
+      this.line('关于骑行助手','v0.9.0',()=>{this.go('about')})
     }.backgroundColor(this.tone.card).borderRadius(20)
   }
   async exportData() {
@@ -1742,7 +1915,7 @@ struct Index {
       if (this.error) { Text(this.error).fontColor('#D55343') }
     } else if (this.selected==='privacy') {
       this.heading('本机存储')
-      this.hint('应用将本机路线、个人资料、骑行摘要、偏好设置和已连接设备标识保存在本机。可选登录仅向顽鹿服务请求账号及云端记录，退出后清除内存中的登录令牌。FIT 和 GPX 采样坐标、运动指标保存在本机，删除记录会移除详情。底图随应用安装，查看轨迹和制作路线无需联网。导出的 JSON 包含备注，请妥善保管。')
+      this.hint('应用将本机路线、个人资料、骑行摘要、偏好设置和已连接设备标识保存在本机。从顽鹿同步账号与运动记录，确认上传或同步资料后会向顽鹿发送原始 FIT 或所选资料，退出后清除内存中的登录令牌。FIT 和 GPX 采样坐标、运动指标保存在本机，删除记录会移除详情。底图随应用安装，查看轨迹和制作路线无需联网。导出的 JSON 包含备注，请妥善保管。')
       this.hint('移除设备不会删除骑行记录。卸载应用可能丢失本机记录，请提前导出。')
       Column() {
         this.line('清空本次连接日志',String(this.logs.length)+' 条',()=>{this.logs=[];this.copyState=''})
@@ -1758,7 +1931,7 @@ struct Index {
       this.hint('蓝牙通知计数不代表档位。换挡标记仅记录时间，不会发送变速指令。')
     } else {
       Image($r('app.media.bike')).width(76).height(76).borderRadius(20)
-      Text('RideProbe  0.8.2').fontSize(22).fontColor(this.tone.ink).fontWeight(FontWeight.Bold)
+      Text('RideProbe  0.9.0').fontSize(22).fontColor(this.tone.ink).fontWeight(FontWeight.Bold)
       this.hint('独立开发的鸿蒙骑行助手，与迈金和顽鹿无官方关联。')
       this.line('使用帮助','',()=>{this.go('help')})
       this.line('隐私与存储','',()=>{this.go('privacy')})
@@ -1875,7 +2048,7 @@ struct Index {
             Image($r('app.media.settings')).fillColor(this.tone.ink).width(41).height(41).padding(9)
               .backgroundColor(this.tone.card).borderRadius(22).accessibilityText('软件设置').onClick(()=>{this.go('settings')})
           } else {
-            Button('＋').width(40).height(40).fontColor(this.tone.ink).fontSize(24).backgroundColor(this.tone.card)
+            Image(i===0?$r('app.media.search_device'):$r('app.media.new_ride')).width(42).height(42).padding(9).fillColor(this.tone.ink).backgroundColor(this.tone.card).borderRadius(21)
               .accessibilityText(i===0?'添加设备':'添加骑行')
               .onClick(()=>{if(i===0){this.go('scan');this.scan()}else this.go('add')})
           }

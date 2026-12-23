@@ -1,3 +1,4 @@
+import type { Activity } from './Cloud'
 export interface Ride {
   id: string
   date: string
@@ -183,6 +184,15 @@ export interface Lap {
 }
 
 export class RideDetail {
+  coast:number=-1
+  timer:number=0
+  average:number=0
+  stress:number=-1
+  intensity:number=-1
+  ftp:number=0
+  work:number=-1
+  ascent:number=-1
+  analyzed:boolean=false
   started: number = 0
   elapsed: number = 0
   topSpeed: number = 0
@@ -324,6 +334,7 @@ export function fromFit(data: ArrayBuffer): Ride {
     }
   }
   if (i!==end || !timestamp || !distance || !durationMs) throw new Error('Missing cycling session')
+  detail.ascent=ascent
   detail.started=(timestamp+631065600)*1000
   if (sessions>1) detail.hr=detail.watts=detail.cadence=detail.powerNP=0
   if (hasOtherSport) detail.laps=[]
@@ -331,4 +342,26 @@ export function fromFit(data: ArrayBuffer): Ride {
   return {detail:detail,id:String(Date.now()),date:day(new Date(detail.started)),title:'FIT 骑行',
     km:Number((distance/100000).toFixed(3)),minutes:Number((durationMs/60000).toFixed(3)),climb:ascent,
     note:''}
+}
+
+export function analyze(d:RideDetail,r:Activity):void {
+  d.elapsed=Number(r.totalTime || r.total_time)||d.elapsed
+  d.timer=Number(r.time)||0
+  d.coast=r.coasting_time==null?-1:Number(r.coasting_time)
+  d.ascent=Math.round(Number(r.elevation || r.total_ascent)||Math.max(0,d.ascent || 0))
+  d.hr=Number(r.avgHeart)||d.hr
+  d.maxHr=Number(r.maxHeart)||d.maxHr
+  d.average=Number(r.avgSpeed)||0
+  d.topSpeed=Number(r.maxSpeed)||d.topSpeed
+  d.watts=Number(r.avgPower)||d.watts
+  d.maxWatts=Number(r.maxPower)||d.maxWatts
+  d.cadence=Number(r.avgCadence)||d.cadence
+  d.maxCadence=Number(r.maxCadence)||d.maxCadence
+  d.calories=Math.round(Number(r.cal)||d.calories)
+  d.powerNP=Number(r.NP)||d.powerNP
+  d.ftp=Number(r.FTP)||0
+  d.intensity=r.IF!=null?Number(r.IF):d.ftp>0?d.powerNP/d.ftp:-1
+  d.stress=r.TSS!=null?Number(r.TSS):-1
+  d.work=r.totalWork!=null?Number(r.totalWork):-1
+  d.analyzed=true
 }

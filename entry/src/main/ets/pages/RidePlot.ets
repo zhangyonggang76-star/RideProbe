@@ -75,11 +75,21 @@ export struct TrackMap {
   @State magnification:number=1
   @State query:string=''
   @State matches:PlaceHit[]=[]
+  private names:string[]=[]
   search() {
     if(!this.local || !this.query.trim()) return
     let decoder=util.TextDecoder.create('utf-8')
     try {
       this.matches=places(this.local,new util.TextEncoder().encodeInto(this.query.trim()),(b:Uint8Array)=>decoder.decodeToString(b))
+      let hits:PlaceHit[]=[]
+      for(let line of this.names) {
+        if(!line.includes(this.query.trim())) continue
+        let fields=line.split('\t')
+        if(fields.length!==3 || !fields[0].includes(this.query.trim())) continue
+        hits.push({name:fields[0],lat:Number(fields[1]),lon:Number(fields[2])})
+        if(hits.length===3) break
+      }
+      this.matches=hits.concat(this.matches).slice(0,4)
       if(!this.matches.length) this.status='未找到对应地名'
     } catch {this.status='离线搜索失败'}
   }
@@ -161,6 +171,10 @@ export struct TrackMap {
       let bytes=await context.resourceManager.getRawFileContent('qingdao.rpmdata')
       if(this.disposed) return
       this.local=bytes
+      if(this.editing) {
+        let placesFile=await context.resourceManager.getRawFileContent('places.tsv')
+        this.names=util.TextDecoder.create('utf-8').decodeToString(placesFile).split('\n')
+      }
       if(this.ready) this.paint()
     } catch { this.status='未能读取离线地图' }
   }
@@ -233,6 +247,12 @@ export struct TrackMap {
             .translate({x:this.dx,y:this.dy})
         }.width('100%').height('100%').clip(true)
           .priorityGesture(GestureGroup(GestureMode.Parallel,
+            TapGesture({count:1,fingers:1}).onAction((event:GestureEvent)=>{
+              if(!this.editing || !event.fingerList.length) return
+              let f=event.fingerList[0]
+              let p=this.frame.move((this.ctx.width-96)/2-f.localX,(this.ctx.height-96)/2-f.localY,0)
+              this.addPoint(p.lat.toFixed(7)+','+p.lon.toFixed(7))
+            }),
             PanGesture({fingers:1,distance:3})
               .onActionUpdate((e:GestureEvent)=>{this.pan(e)})
               .onActionEnd(()=>{this.finishPan()})
@@ -259,7 +279,7 @@ export struct TrackMap {
                   this.query=hit.name
                   this.paint()
                 })
-            },(hit:PlaceHit)=>hit.name)
+            },(hit:PlaceHit)=>hit.name+hit.lat+','+hit.lon)
           }.position({x:8,y:10}).width('calc(100% - 68vp)').zIndex(2)
           Image($r('app.media.map_center')).width(28).height(28).backgroundColor('#DCFFFFFF').borderRadius(14)
             .position({x:'50%',y:'50%'}).translate({x:-14,y:-14}).hitTestBehavior(HitTestMode.None)

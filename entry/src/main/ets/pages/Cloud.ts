@@ -1,4 +1,19 @@
 export interface Activity {
+  coasting_time?:number
+  cal?:number
+  FTP?:number
+  NP?:number
+  TSS?:number
+  IF?:number
+  avgHeart?:number
+  maxHeart?:number
+  avgPower?:number
+  maxPower?:number
+  avgCadence?:number
+  maxCadence?:number
+  avgSpeed?:number
+  maxSpeed?:number
+  totalWork?:number
   id?: string | number
   activity_id?: string
   fitUrl?: string
