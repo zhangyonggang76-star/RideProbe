@@ -1321,7 +1321,7 @@ struct Index {
       this.line('软件设置','',()=>{this.go('settings')})
       this.line('隐私与存储','',()=>{this.go('privacy')})
       this.line('使用帮助','',()=>{this.go('help')})
-      this.line('关于骑行助手','v0.6.0',()=>{this.go('about')})
+      this.line('关于骑行助手','v0.7.0',()=>{this.go('about')})
     }.backgroundColor(this.tone.card).borderRadius(20)
   }
   async exportData() {
@@ -1409,7 +1409,7 @@ struct Index {
       this.hint('蓝牙通知计数不代表档位。换挡标记仅记录时间，不会发送变速指令。')
     } else {
       Image($r('app.media.bike')).width(76).height(76).borderRadius(20)
-      Text('RideProbe  0.6.0').fontSize(22).fontColor(this.tone.ink).fontWeight(FontWeight.Bold)
+      Text('RideProbe  0.7.0').fontSize(22).fontColor(this.tone.ink).fontWeight(FontWeight.Bold)
       this.hint('独立开发的鸿蒙骑行助手，与迈金和顽鹿无官方关联。')
       this.line('使用帮助','',()=>{this.go('help')})
       this.line('隐私与存储','',()=>{this.go('privacy')})
