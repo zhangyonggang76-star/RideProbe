@@ -34,3 +34,8 @@ for(const [w,h] of [[348,286],[380,754],[680,326]]){
   }
 }
 console.log('Embedded and full-screen bounds, overscan and anchored pinch passed')
+
+import {places} from '../entry/src/main/ets/pages/LocalMap.ts'
+const hits=places(bytes,Buffer.from('香港中路'),b=>Buffer.from(b).toString('utf8'))
+assert(hits.some(h=>h.name==='香港中路'&& h.lon>120 && h.lon<121 && h.lat>36 && h.lat<37))
+console.log('Offline street search passed')

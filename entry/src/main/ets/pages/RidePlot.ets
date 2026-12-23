@@ -1,6 +1,6 @@
 import { util } from '@kit.ArkTS'
 import { MapFrame, Viewport } from './Plot'
-import { drawLocal, MapPen } from './LocalMap'
+import { drawLocal, MapPen, PlaceHit, places } from './LocalMap'
 
 class MapLabel {
   name:string=''
@@ -73,6 +73,16 @@ export struct TrackMap {
   @State dx:number=0
   @State dy:number=0
   @State magnification:number=1
+  @State query:string=''
+  @State matches:PlaceHit[]=[]
+  search() {
+    if(!this.local || !this.query.trim()) return
+    let decoder=util.TextDecoder.create('utf-8')
+    try {
+      this.matches=places(this.local,new util.TextEncoder().encodeInto(this.query.trim()),(b:Uint8Array)=>decoder.decodeToString(b))
+      if(!this.matches.length) this.status='未找到对应地名'
+    } catch {this.status='离线搜索失败'}
+  }
   private pinching:boolean=false
   private anchorX:number=0
   private anchorY:number=0
@@ -234,6 +244,23 @@ export struct TrackMap {
               .onActionCancel(()=>{this.resetTransform()})
           ))
         if(this.editing) {
+          Column({space:3}) {
+            Row({space:5}) {
+              TextInput({text:this.query,placeholder:'搜索道路或地名'}).maxLength(25).height(36).layoutWeight(1)
+                .backgroundColor(Color.White).fontColor('#19334C').onSubmit(()=>{this.search()})
+                .onChange((t:string)=>{this.query=t;this.matches=[]})
+              Button('搜索').height(36).fontSize(13).onClick(()=>{this.search()})
+            }.width('100%')
+            ForEach(this.matches,(hit:PlaceHit)=>{
+              Text(hit.name).fontSize(14).fontColor('#183C5B').height(34).width('100%').padding({left:10})
+                .backgroundColor(Color.White).borderRadius(8).onClick(()=>{
+                  this.view=new Viewport(hit.lat,hit.lon,15)
+                  this.matches=[]
+                  this.query=hit.name
+                  this.paint()
+                })
+            },(hit:PlaceHit)=>hit.name)
+          }.position({x:8,y:10}).width('calc(100% - 68vp)').zIndex(2)
           Image($r('app.media.map_center')).width(28).height(28).backgroundColor('#DCFFFFFF').borderRadius(14)
             .position({x:'50%',y:'50%'}).translate({x:-14,y:-14}).hitTestBehavior(HitTestMode.None)
         }

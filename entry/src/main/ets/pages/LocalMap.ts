@@ -56,3 +56,53 @@ export function drawLocal(bytes:Uint8Array,zoom:number,x0:number,y0:number,width
   }
   return drawn
 }
+
+export interface PlaceHit {
+  name:string
+  lat:number
+  lon:number
+}
+
+// Search the embedded name bytes without creating road geometry or making network calls.
+export function places(bytes:Uint8Array,query:Uint8Array,decode:(s:Uint8Array)=>string):PlaceHit[] {
+  let out:PlaceHit[]=[]
+  if (!query.length) return out
+  let view=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength)
+  if(view.getUint32(0)!==0x52504d31) throw new Error('Invalid region')
+  let names=new Set<string>()
+  let p=4
+  while(p<bytes.length) {
+    let end=p+24+view.getUint32(p+20,true)
+    if(end>bytes.length) throw new Error('Incomplete region')
+    if(bytes[p]<6) { p=end;continue }
+    let wide=view.getUint16(p+2,true)===1
+    let x0=view.getUint32(p+4,true)
+    let y0=view.getUint32(p+8,true)
+    let stride=wide?8:4
+    p+=24
+    while(p<end) {
+      let count=view.getUint16(p,true)
+      let size=bytes[p+2]
+      let start=p+3
+      let mid=start+size+Math.floor(count/2)*stride
+      p=start+size+count*stride
+      if(!count || size<query.length)continue
+      let match=false
+      for(let i=start;i<=start+size-query.length;i++) {
+        let j=0
+        while(j<query.length && query[j]===bytes[i+j])j++
+        if(j===query.length){match=true;break}
+      }
+      if(!match)continue
+      let name=decode(bytes.subarray(start,start+size))
+      if(names.has(name))continue
+      names.add(name)
+      let x=(x0+(wide?view.getUint32(mid,true):view.getUint16(mid,true)))/67108864
+      let y=(y0+(wide?view.getUint32(mid+4,true):view.getUint16(mid+2,true)))/67108864
+      let hit:PlaceHit={name:name,lat:Math.atan(Math.sinh(Math.PI*(1-2*y)))*180/Math.PI,lon:x*360-180}
+      if(size===query.length)out.unshift(hit)
+      else if(out.length<5)out.push(hit)
+    }
+  }
+  return out.slice(0,5)
+}

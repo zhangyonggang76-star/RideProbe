@@ -1,3 +1,7 @@
+import { RecordBrowser } from './RecordBrowser'
+import { sameRide } from './WebRows'
+import { GearReader } from './Gears'
+import { RouteShelf, RouteData, writeRoute } from './RouteShelf'
 import { TrackMap, SparkLine } from './RidePlot'
 import { series, planSamples, Viewport } from './Plot'
 import { materialStyle, dropTab } from './Navigation'
@@ -30,6 +34,12 @@ class Unit {
   subscriptions: string = ''
   data04: string = ''
   events: string = ''
+  gear: string = '—'
+  calibration: string = '选定实际后拨档位后采样，至少采集 3 个不同档位，再回到首档复测。'
+  sampling:boolean=false
+  reader:GearReader=new GearReader()
+  timeout:number=-1
+  stale:number=-1
   count05: number = 0
   count06: number = 0
   constructor(id: string, name: string) {
@@ -100,6 +110,22 @@ struct RideDeviceCard {
   @State expanded: boolean = false
   @State raw: boolean = false
   @State marked: string = ''
+  @State chosenGear:number=1
+  sampleGear() {
+    let u=this.unit
+    if(!u.online || u.sampling)return
+    let reader=u.reader
+    reader.begin(this.chosenGear,Date.now())
+    u.sampling=true
+    u.gear='—'
+    u.calibration=reader.status
+    u.timeout=setTimeout(()=>{
+      if(u.reader!==reader)return
+      reader.finish()
+      u.sampling=false
+      u.calibration=reader.status
+    },5500)
+  }
   openTool: (id:string)=>void = (id:string)=>{}
   mark: () => void = () => {}
   connect: () => void = () => {}
@@ -119,10 +145,10 @@ struct RideDeviceCard {
       Text(icon).width(32).height(32).fontColor(Color.White).fontWeight(FontWeight.Bold)
         .textAlign(TextAlign.Center).borderRadius(16).backgroundColor(color)
       Text(title).fontSize(16).fontWeight(FontWeight.Medium).fontColor(this.tone.ink)
-      Text(title==='我的路线'?'导入与导出 GPX':title==='后拨微调'?'本机备注':'待支持').fontSize(12).fontColor(this.tone.muted)
+      Text(title==='我的路线'?'创建与管理路线':title==='后拨微调'?'本机备注':'待支持').fontSize(12).fontColor(this.tone.muted)
     }.alignItems(HorizontalAlign.Start).padding(15).layoutWeight(1).backgroundColor(this.tone.card)
       .borderRadius(18).onClick(() => {
-        if(title==='我的路线'){this.openTool('plan');return}
+        if(title==='我的路线'){this.openTool('shelf');return}
         if(title==='后拨微调'){this.openTool('adjust');return}
         this.getUIContext().showAlertDialog({ title: title, message: '此功能尚未接入设备，当前不会修改任何设置。', confirm: { value: '知道了', action: () => {} } })
       })
@@ -158,7 +184,19 @@ struct RideDeviceCard {
       Column() {
         Text('设备信息').width('100%').fontSize(17).fontWeight(FontWeight.Bold).fontColor(this.tone.ink).margin({ bottom: 6 })
         if (family(this.unit.name) === 'PES 电变') {
-          this.field('当前档位', '暂未识别')
+          Text('后拨档位   '+this.unit.gear+'   ·   校准估计').fontColor(this.tone.blue).fontSize(18).fontWeight(FontWeight.Bold).width('100%')
+          if(this.unit.online) {
+            Text(this.unit.calibration).fontSize(13).fontColor(this.tone.muted).width('100%').margin({top:10,bottom:10})
+            Row({space:8}) {
+              Button('减').height(36).width(50).enabled(!this.unit.sampling && this.chosenGear>1).onClick(()=>{this.chosenGear--})
+              Text(String(this.chosenGear)).fontColor(this.tone.ink).fontSize(18)
+              Button('加').height(36).width(50).enabled(!this.unit.sampling && this.chosenGear<13).onClick(()=>{this.chosenGear++})
+              Button(this.unit.sampling?'采样中':'采样').layoutWeight(1).enabled(!this.unit.sampling).onClick(()=>{this.sampleGear()})
+            }.width('100%')
+            Button('重置校准').fontSize(13).enabled(!this.unit.sampling).fontColor(this.tone.blue).backgroundColor(this.tone.soft)
+              .onClick(()=>{this.unit.reader=new GearReader();this.unit.gear='—';this.unit.calibration=this.unit.reader.status})
+            Text('加减仅选择样本标签，不移动后拨。连接断开后校准清除。').fontSize(12).fontColor(this.tone.muted)
+          }
         }
         this.field('厂商', infoValue(this.unit.info, '厂商'))
         this.field('型号', infoValue(this.unit.info, '型号'))
@@ -232,7 +270,41 @@ struct Index {
   @State autoPull: boolean = false
   @State loginName: string = ''
   @State secret: string = ''
+  @State browserOpen:boolean=false
+  @State routeName:string=''
+  private routeId:string=''
+  private favorite:boolean=false
   @State planSize: number = 0
+
+  private async importWeb(rows:Ride[]):Promise<string> {
+    let book=this.book
+    if(!book || this.saving || this.syncing || !this.ready) throw new Error()
+    this.saving=true
+    let added:Ride[]=[]
+    let enhanced=0
+    try {
+      for(let r of rows) {
+        if(!validRide(r)) continue
+        let old=this.rides.find((a:Ride)=>sameRide(a,r))
+        if(old) {
+          if(r.detail && !fs.accessSync(this.extraPath(old.id))) {
+            this.storeDetail(old.id,r.detail)
+            enhanced++
+          }
+          continue
+        }
+        if(added.some((a:Ride)=>sameRide(a,r))) continue
+        if(r.detail) this.storeDetail(r.id,r.detail)
+        let row:Ride={id:r.id,title:r.title,date:r.date,km:r.km,minutes:r.minutes,climb:r.climb,note:r.note}
+        book.putSync(row.id,JSON.stringify(row))
+        added.push(row)
+      }
+      await book.flush()
+      this.rides=this.sortRides(this.rides.concat(added))
+      this.filterData(0)
+      return '本机新增 '+added.length+' 条，补充详情 '+enhanced+' 条，跳过 '+(rows.length-added.length-enhanced)+' 条。关闭后在数据页查看。'
+    } finally {this.saving=false}
+  }
   @State planRevision:number=0
   @State fullMap:boolean=false
   private mapView?:Viewport
@@ -303,6 +375,7 @@ struct Index {
       this.syncText='已登录，本机存储暂未就绪，请稍后点同步骑行记录。'
       return
     }
+    if (this.browserOpen) return
     if (auto && (!this.autoPull || Date.now()-this.lastAuto < 60000)) return
     this.lastAuto=Date.now()
     this.syncing=true
@@ -383,6 +456,9 @@ struct Index {
   @Builder
   accountView() {
     Column({space:14}) {
+      Button('打开顽鹿网页并导入').width('100%').backgroundColor(this.themeColor()).enabled(!this.syncing)
+        .onClick(()=>{this.secret='';this.browserOpen=true})
+      this.hint('在独立网页中登录。点「读取本页」预览当前运动记录，确认后写入本机。网页登录与下方接口登录相互独立。')
       Text(this.logged?'顽鹿账号已登录':'顽鹿运动 · 实验性接入').fontSize(18).fontWeight(FontWeight.Bold).fontColor(this.tone.ink).width('100%')
       if (!this.logged) {
         this.hint('仅使用自己的账号。此功能使用非官方适配的顽鹿网页接口。点击登录会通过 HTTPS 向 www.onelap.cn 发送账号及密码摘要。登录返回的昵称、身高和体重将更新本机资料。会话令牌和登录 Cookie 仅保存在内存中。登录后自动同步最近一页骑行摘要到本机。')
@@ -453,6 +529,47 @@ struct Index {
     } catch {this.notice('未导出','请检查登录状态和记录是否有原始 FIT 文件。')}
     finally {this.syncing=false}
   }
+  private loadRoute(data:RouteData) {
+    this.routeId=data.id
+    this.routeName=data.name
+    this.favorite=data.favorite
+    this.points=data.points.slice()
+    this.reversePlan=false
+    this.mapKey++
+    this.updatePlan()
+    if(this.selected!=='plan')this.go('plan')
+  }
+  private keepPlan(copy:boolean) {
+    if(this.points.length<2) return
+    try {
+      let ctx=this.getUIContext().getHostContext() as common.UIAbilityContext
+      let data=new RouteData()
+      data.id=copy || !this.routeId ? String(Date.now()) : this.routeId
+      data.name=this.routeName.trim() || '骑行路线 '+day(new Date())
+      data.favorite=copy?false:this.favorite
+      data.points=this.reversePlan?this.points.slice().reverse():this.points.slice()
+      writeRoute(ctx.filesDir,data)
+      this.routeId=data.id
+      this.routeName=data.name
+      this.favorite=data.favorite
+      this.routeHint='已保存到「我的路线」。'
+    } catch {this.routeHint='保存失败，请检查本机存储。'}
+  }
+  @Builder
+  newRoute() {
+    this.hint('可在离线地图逐点创建，或导入 GPX。已有轨迹的骑行记录也可转为路线。')
+    Column() {
+      this.line('地图创建','青岛离线地图',()=>{this.loadRoute(new RouteData())})
+      this.line('导入路书文件','GPX',()=>{this.openPlan()})
+      this.line('骑行记录转路线','选择记录',()=>{this.filterData(0);this.root(1)})
+      this.line('网页端创建','复制官网网址',()=>{
+        pasteboard.getSystemPasteboard().setData(pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN,'https://www.onelap.cn/'))
+          .then(()=>{this.notice('网址已复制','在顽鹿官网的「我的路线」中管理网页路线。')})
+          .catch(()=>{this.notice('官网网址','https://www.onelap.cn/')})
+      })
+    }.backgroundColor(this.tone.card).borderRadius(20)
+    if(this.routeHint){Text(this.routeHint).fontColor(this.tone.muted)}
+  }
   async openPlan() {
     if (this.loading) return
     this.loading=true
@@ -468,10 +585,11 @@ struct Index {
         let buf=new ArrayBuffer(n)
         if ((await fs.read(f.fd,buf))!==n) throw new Error()
         let pts=routePoints(util.TextDecoder.create('utf-8').decodeToString(new Uint8Array(buf)))
-        this.mapKey++
-        this.points=pts
-        this.planSize=pts.length
-        this.reversePlan=false
+        if(this.selected!=='newRoute' && this.selected!=='plan')return
+        let data=new RouteData()
+        data.points=pts
+        data.name='GPX 路线 '+day(new Date())
+        this.loadRoute(data)
       } finally {await fs.close(f)}
     } catch { this.routeHint='未导入，请检查 GPX 文件大小及路线坐标。' }
     finally { this.loading=false }
@@ -503,6 +621,9 @@ struct Index {
       if(Math.abs(p[0])<=85.05 && Math.abs(p[1])<=180) pts.push(p[0].toFixed(7)+','+p[1].toFixed(7))
     }
     if(pts.length<2) return
+    this.routeId=''
+    this.routeName=this.current.title
+    this.favorite=false
     this.points=pts
     this.reversePlan=false
     this.updatePlan()
@@ -511,7 +632,8 @@ struct Index {
   }
   @Builder
   planView() {
-    this.heading('路线制作')
+    TextInput({text:this.routeName,placeholder:'路线名称'}).maxLength(48).fontColor(this.tone.ink)
+      .backgroundColor(this.tone.card).onChange((value:string)=>{this.routeName=value})
     this.hint('青岛及周边底图已内置。单指拖动、双指缩放，点全屏展开地图。将十字准星移到目标位置，按顺序添加路线点。也可以导入 GPX。')
     ForEach([this.mapKey],(key:number)=>{
       TrackMap({editing:true,revision:this.planRevision,readPlan:()=>planSamples(this.points,this.reversePlan),
@@ -542,10 +664,14 @@ struct Index {
           this.getUIContext().showAlertDialog({title:'导入并替换当前路线？',message:'请先导出需要保留的路线。',
             primaryButton:{value:'取消',action:()=>{}},secondaryButton:{value:'继续',action:()=>{this.openPlan()}}})
         })
+      Row({space:8}) {
+        Button('保存路线').layoutWeight(1).enabled(this.planSize>1 && !this.loading).onClick(()=>{this.keepPlan(false)})
+        Button('另存为新路线').layoutWeight(1).enabled(this.planSize>1 && !this.loading).onClick(()=>{this.keepPlan(true)})
+      }.width('100%')
       Button('导出路线 GPX').backgroundColor(this.themeColor()).width('100%').enabled(this.planSize>1 && !this.loading).onClick(()=>{this.savePlan()})
       if (this.routeHint) {Text(this.routeHint).fontColor(this.tone.muted).fontSize(14)}
     }.padding(14).backgroundColor(this.tone.card).borderRadius(20)
-    this.hint('路线仅在本次运行中保留。相邻点直线相连，不自动沿路规划。导出为单段坐标轨迹，不保留时间、海拔或提示点。请核对通行条件，再通过顽鹿运动导入并发送至 C506 SE。')
+    this.hint('请在退出前保存路线。相邻点直线相连，不自动沿路规划。导出为单段坐标轨迹，不保留时间、海拔或提示点。请核对通行条件，再通过顽鹿运动导入并发送至 C506 SE。')
   }
   @Builder
   adjustView() {
@@ -613,7 +739,7 @@ struct Index {
   async copyLog() {
     try {
       await pasteboard.getSystemPasteboard().setData(pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN,
-        'RideProbe 0.6\n' + this.logs.join('\n')))
+        'RideProbe 0.8\n' + this.logs.join('\n')))
       this.copyState = '已复制，可粘贴到聊天中'
     } catch { this.copyState = '请长按日志复制' }
   }
@@ -676,6 +802,12 @@ struct Index {
       try { link.client.disconnect() } catch {}
       try { link.client.close() } catch {}
     }
+    clearTimeout(u.timeout)
+    clearTimeout(u.stale)
+    u.sampling=false
+    u.gear='—'
+    u.reader=new GearReader()
+    u.calibration=u.reader.status
     u.online = false
     u.subscriptions = ''
     u.data04 = ''
@@ -718,6 +850,13 @@ struct Index {
           if (value) u.battery = value
           this.log(u, value ? '收到电量通知' : '电量通知无效')
         } else if (code === '05' || code === '06') {
+          if(code==='05' && family(u.name)==='PES 电变') {
+            u.reader.observe(ch.characteristicValue,Date.now())
+            let display=u.reader.value(Date.now())
+            if(u.gear!==display)u.gear=display
+            clearTimeout(u.stale)
+            if(display!=='—')u.stale=setTimeout(()=>{u.gear='—'},5000)
+          }
           if (code === '05') u.count05++
           else u.count06++
           let line = new Date().toTimeString().slice(0, 8) + '  ' + code + '  ' + preview(ch.characteristicValue)
@@ -1091,6 +1230,7 @@ struct Index {
     if (this.selected) { setTimeout(()=>{if(this.selected)this.scroller.scrollTo({xOffset:0,yOffset:0})},32) }
   }
   onBackPress(): boolean {
+    if(this.browserOpen){if(!this.saving)this.browserOpen=false;return true}
     if(this.fullMap){this.fullMap=false;return true}
     if (!this.selected) return false
     this.back()
@@ -1101,7 +1241,9 @@ struct Index {
   themeColor(): string { return new Palette(false,this.accent).blue }
   activeTitle(): string {
     if (!this.selected) return ['首页','骑行数据','我的'][this.currentTab]
-    if (this.selected==='plan') return '我的路线'
+    if (this.selected==='shelf') return '我的路线'
+    if (this.selected==='newRoute') return '新建路线'
+    if (this.selected==='plan') return '编辑路线'
     if (this.selected==='adjust') return '调节记录'
     let keys = ['settings','profile','account','about','privacy','add','form','ride','sync','help']
     let titles = ['软件设置','个人资料','账号与登录','关于骑行助手','隐私与存储','添加骑行','骑行记录','骑行详情','数据同步','使用帮助']
@@ -1440,7 +1582,7 @@ struct Index {
       this.line('个人资料',this.nick || '编辑',()=>{this.editProfile()})
       this.line('我的设备',String(this.units.length),()=>{this.root(0)})
       this.line('数据同步',this.autoPull?'自动拉取':'手动',()=>{this.go('sync')})
-      this.line('我的路线','GPX',()=>{this.go('plan')})
+      this.line('我的路线','GPX',()=>{this.go('shelf')})
     }.backgroundColor(this.tone.card).borderRadius(20)
     this.goalBar(new Stats(filterPeriod(this.rides,2,new Date())).km)
     this.hint('   偏好与支持')
@@ -1448,7 +1590,7 @@ struct Index {
       this.line('软件设置','',()=>{this.go('settings')})
       this.line('隐私与存储','',()=>{this.go('privacy')})
       this.line('使用帮助','',()=>{this.go('help')})
-      this.line('关于骑行助手','v0.7.4',()=>{this.go('about')})
+      this.line('关于骑行助手','v0.8.0',()=>{this.go('about')})
     }.backgroundColor(this.tone.card).borderRadius(20)
   }
   async exportData() {
@@ -1511,8 +1653,9 @@ struct Index {
       Column() {
         this.line('手动添加','填写骑行摘要',()=>{this.startForm()})
         this.line('导入 GPX',this.loading?'读取中…':'选择文件',()=>{this.pickTrack()})
+        this.line('顽鹿网页导入','运动记录',()=>{if(!this.syncing)this.browserOpen=true})
         this.line('顽鹿云端同步',this.logged?'已登录':'登录',()=>{this.go('account')})
-        this.line('我的路线','GPX',()=>{this.go('plan')})
+        this.line('我的路线','GPX',()=>{this.go('shelf')})
         this.line('导入 FIT',this.loading?'读取中…':'选择骑行文件',()=>{this.pickTrack(true)})
         this.line('导出骑行数据','JSON',()=>{this.exportData()})
       }.backgroundColor(this.tone.card).borderRadius(20)
@@ -1520,7 +1663,7 @@ struct Index {
       if (this.error) { Text(this.error).fontColor('#D55343') }
     } else if (this.selected==='privacy') {
       this.heading('本机存储')
-      this.hint('应用将个人资料、骑行摘要、偏好设置和已连接设备标识保存在本机。可选登录仅向顽鹿服务请求账号及云端记录，退出后清除内存中的登录令牌。FIT 和 GPX 采样坐标、运动指标保存在本机，删除记录会移除详情。底图随应用安装，查看轨迹和制作路线无需联网。导出的 JSON 包含备注，请妥善保管。')
+      this.hint('应用将本机路线、个人资料、骑行摘要、偏好设置和已连接设备标识保存在本机。可选登录仅向顽鹿服务请求账号及云端记录，退出后清除内存中的登录令牌。FIT 和 GPX 采样坐标、运动指标保存在本机，删除记录会移除详情。底图随应用安装，查看轨迹和制作路线无需联网。导出的 JSON 包含备注，请妥善保管。')
       this.hint('移除设备不会删除骑行记录。卸载应用可能丢失本机记录，请提前导出。')
       Column() {
         this.line('清空本次连接日志',String(this.logs.length)+' 条',()=>{this.logs=[];this.copyState=''})
@@ -1536,7 +1679,7 @@ struct Index {
       this.hint('蓝牙通知计数不代表档位。换挡标记仅记录时间，不会发送变速指令。')
     } else {
       Image($r('app.media.bike')).width(76).height(76).borderRadius(20)
-      Text('RideProbe  0.7.4').fontSize(22).fontColor(this.tone.ink).fontWeight(FontWeight.Bold)
+      Text('RideProbe  0.8.0').fontSize(22).fontColor(this.tone.ink).fontWeight(FontWeight.Bold)
       this.hint('独立开发的鸿蒙骑行助手，与迈金和顽鹿无官方关联。')
       this.line('使用帮助','',()=>{this.go('help')})
       this.line('隐私与存储','',()=>{this.go('privacy')})
@@ -1607,7 +1750,7 @@ struct Index {
       }.alignItems(HorizontalAlign.Start).padding(18)
     }.width('100%').borderRadius(23).clip(true).backgroundColor('#101217').onClick(()=>{this.filterData(2);this.root(1)})
     Row({space:10}) {
-      Button('我的路线').backgroundColor(this.tone.card).fontColor(this.tone.ink).layoutWeight(1).onClick(()=>{this.go('plan')})
+      Button('我的路线').backgroundColor(this.tone.card).fontColor(this.tone.ink).layoutWeight(1).onClick(()=>{this.go('shelf')})
       Button('同步记录').backgroundColor(this.tone.card).fontColor(this.tone.ink).layoutWeight(1).onClick(()=>{this.go('account')})
       Button('添加设备').backgroundColor(this.themeColor()).fontColor(Color.White).layoutWeight(1).onClick(()=>{this.go('scan');this.scan()})
     }.width('100%')
@@ -1704,7 +1847,11 @@ struct Index {
           }.width('100%').padding({top:this.topInset+5,left:12,right:12,bottom:9})
           Scroll(this.scroller) {
             Column({space:14}) {
-          if (this.selected==='plan') { this.planView() }
+          if(this.selected==='shelf') {
+            RouteShelf({open:(r:RouteData)=>{this.loadRoute(r)},draft:this.planSize>0,
+              newPlan:()=>{this.routeHint='';this.go('newRoute')},resume:()=>{this.go('plan')}})
+          } else if(this.selected==='newRoute') { this.newRoute() }
+          else if (this.selected==='plan') { this.planView() }
           else if (this.selected==='adjust') { this.adjustView() }
           else if (this.selected==='settings') {this.settingsView()
           } else if (this.selected==='form' || this.selected==='profile') {
@@ -1765,6 +1912,11 @@ struct Index {
           }.layoutWeight(1).width('100%').align(Alignment.Top)
         }.width('100%').height('100%').backgroundColor(this.tone.bg)
           .transition(TransitionEffect.move(TransitionEdge.END).combine(TransitionEffect.opacity(0.7)).animation({duration:300,curve:Curve.EaseOut}))
+      }
+      if(this.browserOpen) {
+        Column() {
+          RecordBrowser({persistRows:(rows:Ride[])=>this.importWeb(rows),closePage:()=>{this.browserOpen=false}})
+        }.width('100%').height('100%').backgroundColor('#F5F7FA').padding({top:this.topInset,bottom:this.bottomInset+4})
       }
       if(this.fullMap) {
         Column() {
