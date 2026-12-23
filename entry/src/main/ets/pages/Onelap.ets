@@ -92,8 +92,8 @@ export class Onelap {
     }
   }
   private headers(url:string,binary:boolean=false):Record<string,string> {
-    let web=url.startsWith('https://www.onelap.cn/api/')
-    if(!web && !url.startsWith('https://otm.onelap.cn/api/otm/')) throw new Error()
+    let web=url==='https://u.onelap.cn/api/login' || url==='https://u.onelap.cn/api/token'
+    if(!web && !url.startsWith('https://u.onelap.cn/api/otm/')) throw new Error()
     let h:Record<string,string>={'Accept':binary?'application/octet-stream':'application/json'}
     if(!web) h['Authorization']=this.session
     let pairs:string[]=[]
@@ -116,7 +116,7 @@ export class Onelap {
         return await this.request(url,options)
       } catch(err) {
         if(version!==this.generation || !this.retryAuth || !this.renewal || attempt>0) throw new Error(this.diagnostic)
-        let endpoint='https://www.onelap.cn/api/token'
+        let endpoint='https://u.onelap.cn/api/token'
         let headers=this.headers(endpoint)
         headers['Content-Type']='application/json'
         let fresh=await this.request(endpoint,{method:http.RequestMethod.POST,header:headers,
@@ -215,8 +215,8 @@ export class Onelap {
     let version = this.generation
     this.blocked=false
     this.retryAuth=false
-    let refresh=url==='https://www.onelap.cn/api/token'
-    let login = url === 'https://www.onelap.cn/api/login'
+    let refresh=url==='https://u.onelap.cn/api/token'
+    let login = url === 'https://u.onelap.cn/api/login'
     let req = http.createHttp()
     this.active = req
     try {
@@ -245,7 +245,7 @@ export class Onelap {
       let code=Number(result.code)
       this.blocked=status===429 || status===403 || code===403 || code===-2 || /风控|risk.control/i.test(String(result.msg || result.message || result.error || ''))
       let denied=status===401 || code===401 || status===403 || code===403
-      this.retryAuth=!login && !refresh && denied && code!==-2 && status!==429 &&
+      this.retryAuth=!login && !refresh && !this.blocked && denied && code!==-2 && status!==429 &&
         !/风控|risk.control|验证|captcha|频繁|禁止|无权限|forbidden|permission|锁定/i.test(String(result.msg || result.message || result.error || ''))
       if (refresh && denied) this.expired=true
       if (!login && (status===401 || code===401)) {
@@ -303,15 +303,10 @@ export class Onelap {
       for (let part of hash) digest += part.toString(16).padStart(2,'0')
     } catch { throw this.failure('手机未能生成登录摘要，尚未向顽鹿发送请求') }
     if (generation!==this.generation) throw new Error()
-    let boundary = '----RideProbe' + Date.now().toString(16)
-    while (account.includes(boundary)) boundary += 'X'
-    let body = '--' + boundary + '\r\nContent-Disposition: form-data; name="account"\r\n\r\n' + account.trim() +
-      '\r\n--' + boundary + '\r\nContent-Disposition: form-data; name="password"\r\n\r\n' + digest +
-      '\r\n--' + boundary + '--\r\n'
-    let data = await this.request('https://www.onelap.cn/api/login',{
+    let data = await this.request('https://u.onelap.cn/api/login',{
       method:http.RequestMethod.POST,
-      header:{'Content-Type':'multipart/form-data; boundary=' + boundary,'Accept':'application/json'},
-      extraData:body
+      header:{'Content-Type':'application/json','Accept':'application/json'},
+      extraData:JSON.stringify({account:account.trim(),password:digest})
     })
     if (generation!==this.generation) throw new Error()
     if (typeof data.token !== 'string' || !data.token.trim() || /[\r\n]/.test(data.token)) throw this.failure('顽鹿响应缺少会话令牌，请在官网检查验证要求')
@@ -321,7 +316,7 @@ export class Onelap {
   }
   async list(page: number): Promise<Activity[]> {
     if (!this.session) throw new Error()
-    let data = await this.readCloud('https://otm.onelap.cn/api/otm/ride_record/list',{
+    let data = await this.readCloud('https://u.onelap.cn/api/otm/ride_record/list',{
       method:http.RequestMethod.POST,
       header:{'Authorization':this.session,'Content-Type':'application/json','Accept':'application/json'},
       extraData:JSON.stringify({page:page,limit:50})
@@ -333,7 +328,7 @@ export class Onelap {
   }
   async detail(id:string): Promise<ReplyData> {
     if (!this.session || !/^[A-Za-z0-9_-]{1,100}$/.test(id)) throw new Error()
-    return this.readCloud('https://otm.onelap.cn/api/otm/ride_record/analysis/'+id,{
+    return this.readCloud('https://u.onelap.cn/api/otm/ride_record/analysis/'+id,{
       method:http.RequestMethod.GET,header:{'Authorization':this.session,'Accept':'application/json'}})
   }
   async fit(id:string): Promise<ArrayBuffer> {
@@ -344,8 +339,8 @@ export class Onelap {
     this.active=req
     try {
       let code= new util.Base64Helper().encodeToStringSync(new util.TextEncoder().encodeInto(reference))
-      let res=await req.request('https://otm.onelap.cn/api/otm/ride_record/analysis/fit_content/'+encodeURIComponent(code),
-        {method:http.RequestMethod.GET,header:this.headers('https://otm.onelap.cn/api/otm/ride_record/analysis/fit_content/'+encodeURIComponent(code),true),
+      let res=await req.request('https://u.onelap.cn/api/otm/ride_record/analysis/fit_content/'+encodeURIComponent(code),
+        {method:http.RequestMethod.GET,header:this.headers('https://u.onelap.cn/api/otm/ride_record/analysis/fit_content/'+encodeURIComponent(code),true),
           expectDataType:http.HttpDataType.ARRAY_BUFFER,usingCache:false,maxRedirects:0,readTimeout:30000,connectTimeout:10000})
       if(res.responseCode!==200 || !(res.result instanceof ArrayBuffer)) throw new Error()
       let bytes=new Uint8Array(res.result)

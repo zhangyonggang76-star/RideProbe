@@ -29,11 +29,10 @@ const Client = new Function('http','cryptoFramework','util','canIUse', code+'\nr
 const client = new Client()
 await assert.rejects(client.list(1))
 await client.login('fixture','local-test')
-assert.equal(requests[0].url,'https://www.onelap.cn/api/login')
+assert.equal(requests[0].url,'https://u.onelap.cn/api/login')
 const {header,extraData}=requests[0].options
-const boundary=header['Content-Type'].split('boundary=')[1]
-assert.ok(boundary)
-assert.equal(extraData,'--'+boundary+'\r\nContent-Disposition: form-data; name="account"\r\n\r\nfixture\r\n--'+boundary+'\r\nContent-Disposition: form-data; name="password"\r\n\r\n000aff\r\n--'+boundary+'--\r\n')
+assert.equal(header['Content-Type'],'application/json')
+assert.deepEqual(JSON.parse(extraData),{account:'fixture',password:'000aff'})
 assert.equal((await client.list(2))[0].id,'9876543210123456789')
 assert.equal(client.total,51)
 assert.equal(client.more,false)
@@ -81,7 +80,7 @@ const view=readFileSync(new URL('../entry/src/main/ets/pages/Index.ets',import.m
 const methods=view.slice(view.indexOf('  async signIn()'),view.indexOf('  @Builder',view.indexOf('  async pull(')))
 const View=new Function('summary','validRide',stripTypeScriptTypes('class View {\n'+methods+'\n}')+';return View')(summary,validRide)
 const db=new Map()
-const app=Object.assign(new View(),{active:true,ready:true,loginName:'fixture',secret:'local-test',
+const app=Object.assign(new View(),{filterData(){},active:true,ready:true,loginName:'fixture',secret:'local-test',
   cloud:client,rides:[],listRevision:0,sortRides:rows=>rows,persist(){},
   book:{putSync:(id,raw)=>db.set(id,JSON.parse(raw)),async flush(){}}})
 const first={id:'ride1',start_time:1704067200,total_distance:12000,total_time:1800}
@@ -126,16 +125,17 @@ const loginWithRefresh={responseCode:200,header:{'set-cookie':[
   'private=secret; Domain=invalid.example; Path=/',
   'expired=sample; Domain=onelap.cn; Max-Age=0; Path=/']},
   result:'{"code":0,"data":[{"token":"initial","refresh_token":"renew"}]}'}
-replies.push(loginWithRefresh,{responseCode:403,result:'{"code":403}'},
+replies.push(loginWithRefresh,{responseCode:401,result:'{"code":401}'},
   '{"code":200,"data":{"token":"updated"}}',page([first],false))
 await client.login('fixture','local-test')
 assert.equal((await client.list(1)).length,1)
 const [attempt,renewed,retry]=requests.slice(-3)
-assert.equal(attempt.options.header.Cookie,'shared=sample')
-assert.equal(renewed.url,'https://www.onelap.cn/api/token')
+assert.equal(attempt.options.header.Cookie,'shared=sample; local=sample')
+assert.equal(renewed.url,'https://u.onelap.cn/api/token')
 assert.equal(renewed.options.header.Cookie,'shared=sample; local=sample')
 assert.deepEqual(JSON.parse(renewed.options.extraData),{token:'renew',from:'web',to:'web'})
 assert.equal(retry.options.header.Authorization,'updated')
+assert.equal(attempt.url,'https://u.onelap.cn/api/otm/ride_record/list')
 const prior=requests.length
 replies.push({responseCode:403,result:'{"code":403,"msg":"风控"}'})
 await assert.rejects(client.list(1),/限制/)
@@ -146,3 +146,25 @@ await client.login('fixture','local-test')
 await client.list(1)
 assert.equal(requests.at(-1).options.header.Cookie,undefined)
 console.log('Scoped cookies, session refresh, refusal and logout passed')
+
+// Generic 403 is not a refresh challenge. A second page must not duplicate the first.
+replies.push(loginWithRefresh,{responseCode:403,result:'{"code":403}'})
+await client.login('fixture','local-test')
+const baseline=requests.length
+await assert.rejects(client.list(1),/403/)
+assert.equal(requests.length,baseline+1)
+assert.equal(client.blocked,true)
+client.clear()
+const third={...first,id:'ride3'}
+const fourth={...first,id:'ride4'}
+replies.push(auth,page([first,third],true),page([first,third],true),page([third,fourth],false))
+app.loginName='fixture'
+app.secret='local-test'
+await app.signIn()
+assert.equal(db.size,3)
+await app.pull(false)
+assert.equal(db.size,4)
+assert.equal(app.rides.length,4)
+assert.equal(JSON.parse(requests.at(-1).options.extraData).page,2)
+assert.equal(replies.length,0)
+console.log('403 stop and multi-page repeat sync passed')

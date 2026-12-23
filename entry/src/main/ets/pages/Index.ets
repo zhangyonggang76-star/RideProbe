@@ -1,5 +1,3 @@
-import { RecordBrowser } from './RecordBrowser'
-import { sameRide } from './WebRows'
 import { GearReader } from './Gears'
 import { RouteShelf, RouteData, writeRoute } from './RouteShelf'
 import { TrackMap, SparkLine } from './RidePlot'
@@ -270,41 +268,11 @@ struct Index {
   @State autoPull: boolean = false
   @State loginName: string = ''
   @State secret: string = ''
-  @State browserOpen:boolean=false
   @State routeName:string=''
   private routeId:string=''
   private favorite:boolean=false
   @State planSize: number = 0
 
-  private async importWeb(rows:Ride[]):Promise<string> {
-    let book=this.book
-    if(!book || this.saving || this.syncing || !this.ready) throw new Error()
-    this.saving=true
-    let added:Ride[]=[]
-    let enhanced=0
-    try {
-      for(let r of rows) {
-        if(!validRide(r)) continue
-        let old=this.rides.find((a:Ride)=>sameRide(a,r))
-        if(old) {
-          if(r.detail && !fs.accessSync(this.extraPath(old.id))) {
-            this.storeDetail(old.id,r.detail)
-            enhanced++
-          }
-          continue
-        }
-        if(added.some((a:Ride)=>sameRide(a,r))) continue
-        if(r.detail) this.storeDetail(r.id,r.detail)
-        let row:Ride={id:r.id,title:r.title,date:r.date,km:r.km,minutes:r.minutes,climb:r.climb,note:r.note}
-        book.putSync(row.id,JSON.stringify(row))
-        added.push(row)
-      }
-      await book.flush()
-      this.rides=this.sortRides(this.rides.concat(added))
-      this.filterData(0)
-      return '本机新增 '+added.length+' 条，补充详情 '+enhanced+' 条，跳过 '+(rows.length-added.length-enhanced)+' 条。关闭后在数据页查看。'
-    } finally {this.saving=false}
-  }
   @State planRevision:number=0
   @State fullMap:boolean=false
   private mapView?:Viewport
@@ -375,7 +343,6 @@ struct Index {
       this.syncText='已登录，本机存储暂未就绪，请稍后点同步骑行记录。'
       return
     }
-    if (this.browserOpen) return
     if (auto && (!this.autoPull || Date.now()-this.lastAuto < 60000)) return
     this.lastAuto=Date.now()
     this.syncing=true
@@ -441,8 +408,9 @@ struct Index {
         if (!batch.length || !this.cloud.more || (this.cloud.total>0 && received.size>=this.cloud.total) ||
           (received.size===before && before>0) || auto || first || processed>=1000) break
       }
+      this.filterData(0)
       this.syncText=prefix+(first?'首批读取完成':'同步完成')+' · 新增 '+saved+' 条，已存在 '+(seen.size-saved)+' 条，跳过 '+skipped+' 条'+
-        (first && this.cloud.more?'。点同步骑行记录可继续读取历史。':'')
+        (first && this.cloud.more && (!this.cloud.total || received.size<this.cloud.total) && processed>0?'。点同步骑行记录可继续读取历史。':'')
     } catch {
       let reason=this.cloud.diagnostic || '同步中断，请检查网络和本机可用空间'
       if(this.cloud.blocked) {
@@ -456,12 +424,9 @@ struct Index {
   @Builder
   accountView() {
     Column({space:14}) {
-      Button('打开顽鹿网页并导入').width('100%').backgroundColor(this.themeColor()).enabled(!this.syncing)
-        .onClick(()=>{this.secret='';this.browserOpen=true})
-      this.hint('在独立网页中登录。点「读取本页」预览当前运动记录，确认后写入本机。网页登录与下方接口登录相互独立。')
       Text(this.logged?'顽鹿账号已登录':'顽鹿运动 · 实验性接入').fontSize(18).fontWeight(FontWeight.Bold).fontColor(this.tone.ink).width('100%')
       if (!this.logged) {
-        this.hint('仅使用自己的账号。此功能使用非官方适配的顽鹿网页接口。点击登录会通过 HTTPS 向 www.onelap.cn 发送账号及密码摘要。登录返回的昵称、身高和体重将更新本机资料。会话令牌和登录 Cookie 仅保存在内存中。登录后自动同步最近一页骑行摘要到本机。')
+        this.hint('仅使用自己的账号。此功能使用非官方适配的顽鹿网页接口。点击登录会通过 HTTPS 向 u.onelap.cn 发送账号及密码摘要。登录返回的昵称、身高和体重将更新本机资料。会话令牌和登录 Cookie 仅保存在内存中。登录后自动同步最近一页骑行摘要到本机。')
         TextInput({text:this.loginName,placeholder:'顽鹿账号'}).fontColor(this.tone.ink).backgroundColor(this.tone.bg)
           .height(48).maxLength(160).onChange((v:string)=>{this.loginName=v})
         TextInput({text:this.secret,placeholder:'顽鹿密码'}).type(InputType.Password).enableAutoFill(false).showPasswordIcon(true)
@@ -1230,7 +1195,6 @@ struct Index {
     if (this.selected) { setTimeout(()=>{if(this.selected)this.scroller.scrollTo({xOffset:0,yOffset:0})},32) }
   }
   onBackPress(): boolean {
-    if(this.browserOpen){if(!this.saving)this.browserOpen=false;return true}
     if(this.fullMap){this.fullMap=false;return true}
     if (!this.selected) return false
     this.back()
@@ -1590,7 +1554,7 @@ struct Index {
       this.line('软件设置','',()=>{this.go('settings')})
       this.line('隐私与存储','',()=>{this.go('privacy')})
       this.line('使用帮助','',()=>{this.go('help')})
-      this.line('关于骑行助手','v0.8.0',()=>{this.go('about')})
+      this.line('关于骑行助手','v0.8.1',()=>{this.go('about')})
     }.backgroundColor(this.tone.card).borderRadius(20)
   }
   async exportData() {
@@ -1653,7 +1617,6 @@ struct Index {
       Column() {
         this.line('手动添加','填写骑行摘要',()=>{this.startForm()})
         this.line('导入 GPX',this.loading?'读取中…':'选择文件',()=>{this.pickTrack()})
-        this.line('顽鹿网页导入','运动记录',()=>{if(!this.syncing)this.browserOpen=true})
         this.line('顽鹿云端同步',this.logged?'已登录':'登录',()=>{this.go('account')})
         this.line('我的路线','GPX',()=>{this.go('shelf')})
         this.line('导入 FIT',this.loading?'读取中…':'选择骑行文件',()=>{this.pickTrack(true)})
@@ -1679,7 +1642,7 @@ struct Index {
       this.hint('蓝牙通知计数不代表档位。换挡标记仅记录时间，不会发送变速指令。')
     } else {
       Image($r('app.media.bike')).width(76).height(76).borderRadius(20)
-      Text('RideProbe  0.8.0').fontSize(22).fontColor(this.tone.ink).fontWeight(FontWeight.Bold)
+      Text('RideProbe  0.8.1').fontSize(22).fontColor(this.tone.ink).fontWeight(FontWeight.Bold)
       this.hint('独立开发的鸿蒙骑行助手，与迈金和顽鹿无官方关联。')
       this.line('使用帮助','',()=>{this.go('help')})
       this.line('隐私与存储','',()=>{this.go('privacy')})
@@ -1913,11 +1876,7 @@ struct Index {
         }.width('100%').height('100%').backgroundColor(this.tone.bg)
           .transition(TransitionEffect.move(TransitionEdge.END).combine(TransitionEffect.opacity(0.7)).animation({duration:300,curve:Curve.EaseOut}))
       }
-      if(this.browserOpen) {
-        Column() {
-          RecordBrowser({persistRows:(rows:Ride[])=>this.importWeb(rows),closePage:()=>{this.browserOpen=false}})
-        }.width('100%').height('100%').backgroundColor('#F5F7FA').padding({top:this.topInset,bottom:this.bottomInset+4})
-      }
+
       if(this.fullMap) {
         Column() {
           TrackMap({full:true,initialView:this.mapView,editing:this.selected==='plan',samples:this.detail.samples,
