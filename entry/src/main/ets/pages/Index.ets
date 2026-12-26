@@ -5,7 +5,7 @@ import { Vault } from './Vault'
 import autoFillManager from '@ohos.app.ability.autoFillManager'
 import { photoAccessHelper } from '@kit.MediaLibraryKit'
 import { image } from '@kit.ImageKit'
-import { RoadGraph } from './Routing'
+import { cyclePath } from './HuaweiMap'
 import { roadPoint } from './RoadPoint'
 import { GearReader } from './Gears'
 import { RouteShelf, RouteData, writeRoute } from './RouteShelf'
@@ -293,7 +293,7 @@ struct Index {
   @State stops:string[]=[]
   @State modeStop:number=0
   @State routing:boolean=true
-  private graph?:RoadGraph
+
   private async recalculate(stops:string[]) {
     if(this.loading) return
     if(stops.length>24){this.notice('途经点已满','一条路线最多可选 24 个位置。');return}
@@ -303,8 +303,7 @@ struct Index {
       if(stops.length>1) {
         this.routeHint='正在沿道路规划…'
         let ctx=this.getUIContext().getHostContext() as common.UIAbilityContext
-        if(!this.graph) this.graph=new RoadGraph(await ctx.resourceManager.getRawFileContent('roads.bin'))
-        result=await this.graph.path(stops)
+        result=await cyclePath(ctx,stops)
       }
       if(this.selected!=='plan') return
       this.stops=stops
@@ -631,7 +630,7 @@ struct Index {
       let reason=this.cloud.diagnostic || '同步中断，请检查网络和本机可用空间'
       if(this.cloud.blocked) {
         this.pauseAuto()
-        reason='云端同步受限，已关闭连接后自动同步。本机地图与 FIT 导入可正常使用。'+reason
+        reason='云端同步受限，已关闭连接后自动同步。FIT 导入可正常使用。'+reason
       }
       if (this.cloud.expired) { this.signOut(); prefix='' }
       this.syncText=prefix+reason+(saved?'，已保存 '+saved+' 条':'')
@@ -859,9 +858,9 @@ struct Index {
   }
   @Builder
   newRoute() {
-    this.hint('可在离线地图逐点创建，或导入 GPX。已有轨迹的骑行记录也可转为路线。')
+    this.hint('可在华为地图逐点创建，或导入 GPX。已有轨迹的骑行记录也可转为路线。')
     Column() {
-      this.line('地图创建','华为地图与本地路网',()=>{this.loadRoute(new RouteData())})
+      this.line('地图创建','华为骑行规划',()=>{this.loadRoute(new RouteData())})
       this.line('导入路书文件','GPX',()=>{this.openPlan()})
       this.line('骑行记录转路线','选择记录',()=>{this.filterData(0);this.root(1)})
       this.line('网页端创建','复制官网网址',()=>{
@@ -975,7 +974,7 @@ struct Index {
             .fontColor(i===this.modeStop?Color.White:this.tone.ink).onClick(()=>{this.modeStop=i})
         })
       }.width('100%')
-      this.hint('点地图或搜索定位后添加。起终点选好后，再点地图可插入途经点。青岛离线路网仅供规划，请核对通行限制。')
+      this.hint('点地图或搜索定位后添加。起终点选好后，再点地图可插入途经点。搜索词和规划点将提交华为地图，请核对通行限制。')
     } else {this.hint('原轨迹模式 · 新增点按直线连接。清空后可沿路规划。')}
     ForEach([this.mapKey],(key:number)=>{
       TrackMap({editing:true,revision:this.planRevision,readPlan:()=>planSamples(this.points,this.reversePlan),
@@ -1039,7 +1038,7 @@ struct Index {
       Button('导出路线 GPX').backgroundColor(this.themeColor()).width('100%').enabled(this.planSize>1 && !this.loading).onClick(()=>{this.savePlan()})
       if (this.routeHint) {Text(this.routeHint).fontColor(this.tone.muted).fontSize(14)}
     }.padding(14).backgroundColor(this.tone.card).borderRadius(20)
-    this.hint('请在退出前保存路线。规划点会吸附到附近道路。离线数据可能缺少临时封路和转弯限制。导出为单段坐标轨迹，不保留时间、海拔或提示点。请核对通行条件，再通过顽鹿运动导入并发送至 C506 SE。')
+    this.hint('请在退出前保存路线。规划点会吸附到附近道路。地图可能缺少临时封路和转弯限制。导出为单段坐标轨迹，不保留时间、海拔或提示点。请核对通行条件，再通过顽鹿运动导入并发送至 C506 SE。')
   }
   @Builder
   adjustView() {
@@ -1109,7 +1108,7 @@ struct Index {
   async copyLog() {
     try {
       await pasteboard.getSystemPasteboard().setData(pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN,
-        'RideProbe 0.10.0\n' + this.logs.join('\n')))
+        'RideProbe 0.11.0\n' + this.logs.join('\n')))
       this.copyState = '已复制，可粘贴到聊天中'
     } catch { this.copyState = '请长按日志复制' }
   }
@@ -2165,7 +2164,7 @@ struct Index {
       this.line('软件设置','',()=>{this.go('settings')})
       this.line('隐私与存储','',()=>{this.go('privacy')})
       this.line('使用帮助','',()=>{this.go('help')})
-      this.line('关于骑行助手','v0.10.0',()=>{this.go('about')})
+      this.line('关于骑行助手','v0.11.0',()=>{this.go('about')})
     }.backgroundColor(this.tone.card).borderRadius(20)
   }
   async exportData() {
@@ -2245,7 +2244,7 @@ struct Index {
       if (this.error) { Text(this.error).fontColor('#D55343') }
     } else if (this.selected==='privacy') {
       this.heading('本机存储')
-      this.hint('应用将本机路线、个人资料、骑行摘要、偏好设置和已连接设备标识保存在本机。从顽鹿同步账号与运动记录，确认后向顽鹿上传 FIT、GPX 或所选资料，退出账号后清除安全存储中的会话令牌。FIT 和 GPX 采样坐标、运动指标保存在本机，删除记录会移除详情。青岛底图随应用安装。切换华为地图将联网加载可视区域，跳转花瓣地图导航会传递起终点。导出的 JSON 包含备注，请妥善保管。')
+      this.hint('应用将本机路线、个人资料、骑行摘要、偏好设置和已连接设备标识保存在本机。从顽鹿同步账号与运动记录，确认后向顽鹿上传 FIT、GPX 或所选资料，退出账号后清除安全存储中的会话令牌。FIT 和 GPX 采样坐标、运动指标保存在本机，删除记录会移除详情。华为地图将联网加载可视区域并处理搜索词与规划点，跳转花瓣地图导航会传递起终点。导出的 JSON 包含备注，请妥善保管。')
       this.hint('移除设备不会删除骑行记录。卸载应用可能丢失本机记录，请提前导出。')
       Column() {
         this.line('清空本次连接日志',String(this.logs.length)+' 条',()=>{this.logs=[];this.copyState=''})
@@ -2261,7 +2260,7 @@ struct Index {
       this.hint('蓝牙通知计数不代表档位。换挡标记仅记录时间，不会发送变速指令。')
     } else {
       Image($r('app.media.bike')).width(76).height(76).borderRadius(20)
-      Text('RideProbe  0.10.0').fontSize(22).fontColor(this.tone.ink).fontWeight(FontWeight.Bold)
+      Text('RideProbe  0.11.0').fontSize(22).fontColor(this.tone.ink).fontWeight(FontWeight.Bold)
       this.hint('独立开发的鸿蒙骑行助手，与迈金和顽鹿无官方关联。')
       this.line('使用帮助','',()=>{this.go('help')})
       this.line('隐私与存储','',()=>{this.go('privacy')})

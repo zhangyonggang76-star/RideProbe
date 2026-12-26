@@ -1,7 +1,7 @@
 {
   "module": {
     "name": "entry",
-    "type": "entry", "metadata":[{"name":"ohos.arkui.UIMaterial.state","value":"enable"}],
+    "type": "entry", "metadata":[{"name":"client_id","value":"6917625484119646419"},{"name":"ohos.arkui.UIMaterial.state","value":"enable"}],
     "mainElement": "EntryAbility",
     "deviceTypes": [
       "phone"
