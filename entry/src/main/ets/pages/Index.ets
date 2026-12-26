@@ -1,3 +1,10 @@
+import { systemShare } from '@kit.ShareKit'
+import { fileUri } from '@kit.CoreFileKit'
+import { uniformTypeDescriptor } from '@kit.ArkData'
+import { Vault } from './Vault'
+import autoFillManager from '@ohos.app.ability.autoFillManager'
+import { photoAccessHelper } from '@kit.MediaLibraryKit'
+import { image } from '@kit.ImageKit'
 import { RoadGraph } from './Routing'
 import { roadPoint } from './RoadPoint'
 import { GearReader } from './Gears'
@@ -124,7 +131,7 @@ struct RideDeviceCard {
       reader.finish()
       u.sampling=false
       u.calibration=reader.status
-    },5500)
+    },15000)
   }
   openTool: (id:string)=>void = (id:string)=>{}
   mark: () => void = () => {}
@@ -145,9 +152,10 @@ struct RideDeviceCard {
       Text(icon).width(32).height(32).fontColor(Color.White).fontWeight(FontWeight.Bold)
         .textAlign(TextAlign.Center).borderRadius(16).backgroundColor(color)
       Text(title).fontSize(16).fontWeight(FontWeight.Medium).fontColor(this.tone.ink)
-      Text(title==='我的路线'?'创建与管理路线':title==='后拨微调'?'本机备注':'待支持').fontSize(12).fontColor(this.tone.muted)
+      Text(title==='码表记录'?'导入 FIT 与云同步':title==='我的路线'?'创建与管理路线':title==='后拨微调'?'本机备注':'待支持').fontSize(12).fontColor(this.tone.muted)
     }.alignItems(HorizontalAlign.Start).padding(15).layoutWeight(1).backgroundColor(this.tone.card)
       .borderRadius(18).onClick(() => {
+        if(title==='码表记录'){this.openTool('sync');return}
         if(title==='我的路线'){this.openTool('shelf');return}
         if(title==='后拨微调'){this.openTool('adjust');return}
         this.getUIContext().showAlertDialog({ title: title, message: '此功能尚未接入设备，当前不会修改任何设置。', confirm: { value: '知道了', action: () => {} } })
@@ -206,7 +214,7 @@ struct RideDeviceCard {
       }.padding(16).width('100%').backgroundColor(this.tone.card).borderRadius(18)
       if (family(this.unit.name) === 'C506 SE 码表') {
         Row({ space: 10 }) {
-          this.pending('↗', '快速导航', this.tone.blue)
+          this.pending('↗', '码表记录', this.tone.blue)
           this.pending('⌖', '我的路线', '#02B6A7')
         }.width('100%')
         Row({ space: 10 }) {
@@ -349,17 +357,149 @@ struct Index {
         statusBarContentColor:this.tone.dark?'#FFFFFF':'#17191E',navigationBarContentColor:this.tone.dark?'#FFFFFF':'#17191E'}).catch(()=>{})
     } catch {}
   }
+  private vault:Vault=new Vault()
+  @State private vaultNotice:string=''
+  @State private intervalMinutes:number=15
+  @State private lastSync:string=''
+  @State private localAvatar:string=''
+  @State private cloudAvatar:string=''
+  @State private avatarFailed:boolean=false
+  private syncTimer:number=-1
+  private foreground:boolean=true
+  private lastCheck:number=0
+  private keepSession() {
+    if(!this.logged || !this.active) return
+    try {
+      this.vault.save(this.cloud.tokens().concat(this.website.tokens()))
+      this.vaultNotice=''
+    } catch { this.vaultNotice='安全存储暂不可用，下次启动可能需要重新登录。' }
+  }
+  private restoreAccount() {
+    this.cloud.rotated=()=>{this.keepSession()}
+    this.website.rotated=()=>{this.keepSession()}
+    try {
+      let keys=this.vault.load()
+      if(keys.length!==4) return
+      this.cloud.restore(keys[0],keys[1])
+      this.website.restore(keys[2],keys[3])
+      this.logged=true
+      this.syncText='已恢复会话，正在核对账号…'
+      this.refreshAll()
+    } catch {this.vaultNotice='暂时无法恢复会话，请解锁手机后重试。'}
+  }
+  private async refreshAll() {
+    if(!this.active || !this.logged || this.syncing || this.saving || this.selected==='profile') return
+    this.lastCheck=Date.now()
+    this.syncing=true
+    try {
+      await this.cloud.userInfo()
+      if(!this.active || !this.logged) return
+      try {await this.website.userInfo()} catch {}
+      if(!this.active || !this.logged) return
+      this.gender=this.website.sex || this.cloud.sex
+      this.birth=this.website.birthday || this.cloud.birthday
+      this.cloudAvatar=this.website.avatar || this.cloud.avatar
+      this.avatarFailed=false
+      if(!this.profileLocal) {
+        this.nick=this.website.nickname || this.cloud.nickname || this.nick
+        this.mass=this.website.mass || this.cloud.mass || this.mass
+        this.stature=this.website.stature || this.cloud.stature || this.stature
+        this.persist()
+      }
+    } catch {
+      if(!this.active) return
+      let message=this.cloud.diagnostic || '资料更新失败，保留本机记录。'
+      if(this.cloud.expired) this.signOut()
+      if(this.cloud.blocked) this.pauseAuto()
+      this.syncText=message
+      return
+    } finally { this.syncing=false }
+    await this.pull(false)
+  }
+  private pauseAuto() {
+    this.autoPull=false
+    this.intervalMinutes=0
+    this.persist()
+  }
+  private checkTime() {
+    if(this.foreground && this.intervalMinutes>0 && Date.now()-this.lastCheck>=this.intervalMinutes*60000) this.refreshAll()
+  }
+  onPageShow() { this.foreground=true;this.checkTime() }
+  onPageHide() { this.foreground=false }
+  private profileLocal:boolean=false
+  private avatarFile():string {
+    let ctx=this.getUIContext().getHostContext() as common.UIAbilityContext
+    return ctx.filesDir+'/local-avatar.jpg'
+  }
+  private readAvatar() {
+    try {
+      let file=this.avatarFile()
+      if(!fs.accessSync(file)) return
+      let f=fs.openSync(file,fs.OpenMode.READ_ONLY)
+      try {
+        let n=fs.statSync(f.fd).size
+        if(n<=0 || n>524288)return
+        let bytes=new ArrayBuffer(n)
+        if(fs.readSync(f.fd,bytes)!==n)return
+        this.localAvatar='data:image/jpeg;base64,'+new util.Base64Helper().encodeToStringSync(new Uint8Array(bytes))
+      } finally {fs.closeSync(f)}
+    } catch {this.localAvatar=''}
+  }
+  private resetAvatar() {
+    try {
+      let path=this.avatarFile()
+      if(fs.accessSync(path))fs.unlinkSync(path)
+      this.localAvatar=''
+      this.avatarFailed=false
+    } catch {this.notice('未清除头像','请稍后重试')}
+  }
+  private async chooseAvatar() {
+    try {
+      let result=await new photoAccessHelper.PhotoViewPicker().select({MIMEType:photoAccessHelper.PhotoViewMIMETypes.IMAGE_TYPE,maxSelectNumber:1})
+      if(!result.photoUris.length || !this.active) return
+      let file=await fs.open(result.photoUris[0],fs.OpenMode.READ_ONLY)
+      try {
+        let src=image.createImageSource(file.fd)
+        try {
+          let px=await src.createPixelMap({desiredSize:{width:256,height:256}})
+          let packer=image.createImagePacker()
+          try {
+            let bytes=await packer.packToData(px,{format:'image/jpeg',quality:85})
+            let path=this.avatarFile()
+            let dest=fs.openSync(path+'.new',fs.OpenMode.CREATE|fs.OpenMode.WRITE_ONLY|fs.OpenMode.TRUNC)
+            try { if(fs.writeSync(dest.fd,bytes)!==bytes.byteLength) throw new Error() }
+            finally {fs.closeSync(dest)}
+            fs.renameSync(path+'.new',path)
+            this.readAvatar()
+            this.avatarFailed=false
+          } finally {await packer.release();await px.release()}
+        } finally {await src.release()}
+      } finally {await fs.close(file)}
+    } catch {this.notice('头像未更换','请选择可读取的本机图片。')}
+  }
+  @Builder
+  avatarView() {
+    if((this.localAvatar || this.cloudAvatar) && !this.avatarFailed) {
+      Image(this.localAvatar || this.cloudAvatar).width(62).height(62).borderRadius(31).objectFit(ImageFit.Cover)
+        .onError(()=>{this.avatarFailed=true})
+    } else {
+      Text(this.logged && this.nick ? this.nick.slice(0,1) : '骑').fontSize(25).fontColor(Color.White).fontWeight(FontWeight.Bold)
+        .width(62).height(62).textAlign(TextAlign.Center).backgroundColor(this.themeColor()).borderRadius(31)
+    }
+  }
   async signIn() {
     if (this.syncing || !this.loginName.trim() || !this.secret) return
     this.syncing=true
     this.syncText='正在登录顽鹿…'
     let pass=this.secret
     let account=this.loginName.trim()
-    this.secret=''
     try {
       await this.cloud.login(account,pass)
       if (!this.active) return
+      try {autoFillManager.requestAutoSave(this.getUIContext())} catch {}
+      this.secret=''
       this.logged=true
+      this.keepSession()
       this.extraSync=''
       this.gender=''
       this.birth=''
@@ -375,6 +515,10 @@ struct Index {
       if(!this.active || !this.logged) return
       this.gender=this.website.sex || this.cloud.sex
       this.birth=this.website.birthday || this.cloud.birthday
+      this.keepSession()
+      this.cloudAvatar=this.website.avatar || this.cloud.avatar
+      this.avatarFailed=false
+      this.profileLocal=false
       this.loginName=''
       this.nick=this.website.nickname || this.cloud.nickname || this.nick
       this.stature=this.website.stature || this.cloud.stature || this.stature
@@ -382,10 +526,13 @@ struct Index {
       this.persist()
       this.syncText='已登录，准备读取骑行记录…'
     } catch { this.syncText=this.cloud.diagnostic || '登录未完成，请稍后重试。' }
-    finally { this.syncing=false }
+    finally { this.secret='';this.syncing=false }
     if (this.active && this.logged) await this.pull(false,true)
   }
   signOut() {
+    try {this.vault.forget();this.vaultNotice=''} catch {this.vaultNotice='安全存储清理失败，请解锁后重试。'}
+    this.cloudAvatar=''
+    this.lastSync=''
     this.website.clear()
     this.extraSync=''
     this.gender=''
@@ -397,6 +544,7 @@ struct Index {
     this.secret=''
     this.loginName=''
     this.lastAuto=0
+    this.persist()
   }
   async pull(auto: boolean, first:boolean=false) {
     let book=this.book
@@ -406,6 +554,7 @@ struct Index {
       return
     }
     if (auto && (!this.autoPull || Date.now()-this.lastAuto < 60000)) return
+    this.lastCheck=Date.now()
     this.lastAuto=Date.now()
     this.syncing=true
     let prefix=first?'已登录 · ':auto?'连接后同步 · ':''
@@ -474,12 +623,14 @@ struct Index {
       }
       this.filterData(0)
       await this.enrich(pending.filter((id:string)=>keys.has(id)),auto)
+      if(!this.active || !this.logged)return
+      this.lastSync=new Date().toLocaleString()
       this.syncText=prefix+(first?'登录同步完成':'同步完成')+' · 新增 '+saved+' 条，已存在 '+(seen.size-saved)+' 条，跳过 '+skipped+' 条'+
         (processed>=1000 && this.cloud.more?'。已达单次同步上限。':'')
     } catch {
       let reason=this.cloud.diagnostic || '同步中断，请检查网络和本机可用空间'
       if(this.cloud.blocked) {
-        this.autoPull=false
+        this.pauseAuto()
         reason='云端同步受限，已关闭连接后自动同步。本机地图与 FIT 导入可正常使用。'+reason
       }
       if (this.cloud.expired) { this.signOut(); prefix='' }
@@ -490,22 +641,38 @@ struct Index {
   accountView() {
     Column({space:14}) {
       Text(this.logged?'顽鹿账号已登录':'顽鹿运动 · 实验性接入').fontSize(18).fontWeight(FontWeight.Bold).fontColor(this.tone.ink).width('100%')
+      if(this.vaultNotice){
+        this.hint(this.vaultNotice)
+        if(!this.logged) {
+          Button('清除已保存的会话').enabled(!this.syncing).onClick(()=>{this.signOut()})
+        }
+      }
       if (!this.logged) {
-        this.hint('仅使用自己的账号。此功能使用非官方适配的顽鹿网页接口。点击登录会通过 HTTPS 向 u.onelap.cn 发送账号及密码摘要。登录返回的昵称、身高和体重将更新本机资料。会话令牌和登录 Cookie 仅保存在内存中。登录后自动保存原始 FIT（含位置和健康数据）、骑行详情和我的路线。退出后本机仍会保留。同步还会通过 HTTPS 向 www.onelap.cn 提交相同账号和密码摘要，读取官网资料及路线。')
-        TextInput({text:this.loginName,placeholder:'顽鹿账号'}).fontColor(this.tone.ink).backgroundColor(this.tone.bg)
+        this.hint('仅使用自己的账号。此功能使用非官方适配的顽鹿网页接口。点击登录会通过 HTTPS 向 u.onelap.cn 发送账号及密码摘要。登录返回的昵称、身高和体重将更新本机资料。会话令牌由鸿蒙安全存储保护。密码可由系统密码保险箱保存，应用不保存密码。登录后自动保存原始 FIT（含位置和健康数据）、骑行详情和我的路线。退出后本机仍会保留。同步还会通过 HTTPS 向 www.onelap.cn 提交相同账号和密码摘要，读取官网资料及路线。')
+        TextInput({text:this.loginName,placeholder:'顽鹿账号'}).type(InputType.USER_NAME).enableAutoFill(true).enabled(!this.syncing).fontColor(this.tone.ink).backgroundColor(this.tone.bg)
           .height(48).maxLength(160).onChange((v:string)=>{this.loginName=v})
-        TextInput({text:this.secret,placeholder:'顽鹿密码'}).type(InputType.Password).enableAutoFill(false).showPasswordIcon(true)
+        TextInput({text:this.secret,placeholder:'顽鹿密码'}).type(InputType.Password).enableAutoFill(true).enabled(!this.syncing).showPasswordIcon(true)
           .fontColor(this.tone.ink).backgroundColor(this.tone.bg).height(48).maxLength(256).onChange((v:string)=>{this.secret=v})
         Button(this.syncing?'正在登录…':'登录并同步').width('100%').backgroundColor(this.themeColor()).enabled(!this.syncing && !!this.loginName.trim() && !!this.secret)
           .onClick(()=>{this.signIn()})
       } else {
         this.hint('自动同步骑行摘要、可用的 FIT 详情和官网路线。手动同步最多读取 20 页（约 1,000 条）。摘要加入本机列表，退出登录后仍保留。')
-        Button('同步骑行记录').width('100%').enabled(!this.syncing && !this.saving).backgroundColor(this.themeColor()).onClick(()=>{this.pull(false)})
+        Button(this.syncing?'同步中…':'立即同步').width('100%').enabled(!this.syncing && !this.saving).backgroundColor(this.themeColor()).onClick(()=>{this.refreshAll()})
+        this.hint('前台定时同步 · 资料、骑行与新增路线。上传需手动确认。')
+        Row({space:4}) {
+          ForEach([0,5,15,30],(m:number)=>{
+            Button(m?m+' 分钟':'关闭').fontSize(12).layoutWeight(1).padding(2)
+              .backgroundColor(this.intervalMinutes===m?this.tone.blue:this.tone.soft)
+              .fontColor(this.intervalMinutes===m?Color.White:this.tone.ink)
+              .onClick(()=>{this.intervalMinutes=m;this.persist()})
+          })
+        }.width('100%')
+        if(this.lastSync){this.hint('上次完成 · '+this.lastSync)}
         Row() {
           Text('连接码表后同步最近 50 条').fontColor(this.tone.ink).fontSize(15).layoutWeight(1)
-          Toggle({type:ToggleType.Switch,isOn:this.autoPull}).selectedColor(this.tone.blue).onChange((v:boolean)=>{this.autoPull=v})
+          Toggle({type:ToggleType.Switch,isOn:this.autoPull}).selectedColor(this.tone.blue).onChange((v:boolean)=>{this.autoPull=v;this.persist()})
         }.width('100%')
-        this.hint('仅本次登录生效。连接后读取云端，不会从码表存储中提取文件。记录按云端 ID 去重。')
+        this.hint('连接后读取云端，不会从码表存储中提取文件。记录按云端 ID 去重。')
         Button('退出账号').enabled(!this.syncing).fontColor(this.tone.blue).backgroundColor(this.tone.soft).onClick(()=>{this.signOut()})
       }
       Button('复制顽鹿运动记录网址').width('100%').fontColor(this.tone.blue).backgroundColor(this.tone.soft)
@@ -694,7 +861,7 @@ struct Index {
   newRoute() {
     this.hint('可在离线地图逐点创建，或导入 GPX。已有轨迹的骑行记录也可转为路线。')
     Column() {
-      this.line('地图创建','青岛离线地图',()=>{this.loadRoute(new RouteData())})
+      this.line('地图创建','华为地图与本地路网',()=>{this.loadRoute(new RouteData())})
       this.line('导入路书文件','GPX',()=>{this.openPlan()})
       this.line('骑行记录转路线','选择记录',()=>{this.filterData(0);this.root(1)})
       this.line('网页端创建','复制官网网址',()=>{
@@ -728,6 +895,35 @@ struct Index {
       } finally {await fs.close(f)}
     } catch { this.routeHint='未导入，请检查 GPX 文件大小及路线坐标。' }
     finally { this.loading=false }
+  }
+  private async sendPlan(xml:string) {
+    if(!this.logged || this.syncing || this.loading || this.saving) return
+    this.syncing=true
+    this.loading=true
+    this.routeHint='正在上传 GPX…'
+    try {
+      await this.website.uploadRoute(xml)
+      this.routeHint='官网已接收。请在顽鹿运动「我的路线」核对，再发送至码表。'
+    } catch { this.routeHint='未确认上传。请先在顽鹿官网核对路线，避免重复提交。也可导出 GPX 手动导入。' }
+    finally {this.syncing=false;this.loading=false}
+  }
+  private async sharePlan() {
+    if(this.loading || this.points.length<2) return
+    this.loading=true
+    try {
+      let ctx=this.getUIContext().getHostContext() as common.UIAbilityContext
+      let path=ctx.cacheDir+'/RideProbe-'+Date.now()+'.gpx'
+      let file=await fs.open(path,fs.OpenMode.CREATE|fs.OpenMode.WRITE_ONLY|fs.OpenMode.TRUNC)
+      try {
+        let data=new util.TextEncoder().encodeInto(routeXml(this.points,this.reversePlan))
+        if(await fs.write(file.fd,data.buffer)!==data.byteLength) throw new Error()
+      } finally {await fs.close(file)}
+      let utd=uniformTypeDescriptor.getUniformDataTypeByFilenameExtension('.gpx')
+      let shared=new systemShare.SharedData({utd:utd || 'general.file',uri:fileUri.getUriFromPath(path),title:this.routeName || '骑行路线'})
+      await new systemShare.ShareController(shared).show(ctx,{})
+      this.routeHint='请在接收应用确认导入，再选择 C506 SE 下发。'
+    } catch { this.routeHint='未完成分享，可先导出 GPX 再由顽鹿运动导入。' }
+    finally {this.loading=false}
   }
   async savePlan() {
     if (this.points.length<2 || this.loading) return
@@ -831,6 +1027,15 @@ struct Index {
         Button('保存路线').layoutWeight(1).enabled(this.planSize>1 && !this.loading).onClick(()=>{this.keepPlan(false)})
         Button('另存为新路线').layoutWeight(1).enabled(this.planSize>1 && !this.loading).onClick(()=>{this.keepPlan(true)})
       }.width('100%')
+      if(this.logged) {
+        Button('上传 GPX 到顽鹿').width('100%').enabled(this.planSize>1 && !this.loading && !this.syncing && !this.saving)
+          .onClick(()=>{
+            let xml=routeXml(this.points,this.reversePlan)
+            this.getUIContext().showAlertDialog({title:'上传至顽鹿官网？',message:'将当前路线的全部坐标发送至已登录的顽鹿账号。请在顽鹿运动中核对后再发送到码表。',
+              primaryButton:{value:'取消',action:()=>{}},secondaryButton:{value:'上传',action:()=>{this.sendPlan(xml)}}})
+          })
+      }
+      Button('分享 GPX 到其他应用').width('100%').enabled(this.planSize>1 && !this.loading).onClick(()=>{this.sharePlan()})
       Button('导出路线 GPX').backgroundColor(this.themeColor()).width('100%').enabled(this.planSize>1 && !this.loading).onClick(()=>{this.savePlan()})
       if (this.routeHint) {Text(this.routeHint).fontColor(this.tone.muted).fontSize(14)}
     }.padding(14).backgroundColor(this.tone.card).borderRadius(20)
@@ -870,6 +1075,8 @@ struct Index {
   aboutToAppear() {
     this.active = true
     this.loadApp()
+    if(this.ready)this.restoreAccount()
+    this.syncTimer=setInterval(()=>{this.checkTime();if(this.watchFolder)this.batchImport(true)},30000)
     try {
       this.saved = preferences.getPreferencesSync(this.getUIContext().getHostContext() as common.UIAbilityContext, { name: 'ride_devices' })
       let ids = this.saved.getSync('ids', [] as string[]) as string[]
@@ -902,7 +1109,7 @@ struct Index {
   async copyLog() {
     try {
       await pasteboard.getSystemPasteboard().setData(pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN,
-        'RideProbe 0.8\n' + this.logs.join('\n')))
+        'RideProbe 0.10.0\n' + this.logs.join('\n')))
       this.copyState = '已复制，可粘贴到聊天中'
     } catch { this.copyState = '请长按日志复制' }
   }
@@ -924,7 +1131,10 @@ struct Index {
   }
   aboutToDisappear() {
     this.active = false
-    this.signOut()
+    clearInterval(this.syncTimer)
+    this.cloud.clear()
+    this.website.clear()
+    this.secret=''
     this.stop()
     for (let u of this.units) this.close(u, '已断开')
   }
@@ -1013,8 +1223,16 @@ struct Index {
           if (value) u.battery = value
           this.log(u, value ? '收到电量通知' : '电量通知无效')
         } else if (code === '05' || code === '06') {
-          if(code==='05' && family(u.name)==='PES 电变') {
-            u.reader.observe(ch.characteristicValue,Date.now())
+          if(family(u.name)==='PES 电变') {
+            u.reader.observe(ch.characteristicValue,Date.now(),code)
+            if(u.sampling) {
+              if(u.reader.ready) {
+                clearTimeout(u.timeout)
+                u.reader.finish()
+                u.sampling=false
+              }
+              u.calibration=u.reader.status
+            }
             let display=u.reader.value(Date.now())
             if(u.gear!==display)u.gear=display
             clearTimeout(u.stale)
@@ -1238,6 +1456,10 @@ struct Index {
       this.nick = db.getSync('nick','') as string
       this.stature = db.getSync('stature','') as string
       this.mass = db.getSync('mass','') as string
+      this.readAvatar()
+      this.intervalMinutes=db.getSync('intervalMinutes',15) as number
+      this.autoPull=db.getSync('autoPull',false) as boolean
+      this.profileLocal=db.getSync('profileLocal',false) as boolean
       this.goal = db.getSync('goal','100') as string
       this.recolor()
       let book = preferences.getPreferencesSync(ctx, {name:'ride_log_v1'})
@@ -1272,6 +1494,9 @@ struct Index {
       db.putSync('stature',this.stature)
       db.putSync('mass',this.mass)
       db.putSync('goal',this.goal)
+      db.putSync('intervalMinutes',this.intervalMinutes)
+      db.putSync('autoPull',this.autoPull)
+      db.putSync('profileLocal',this.profileLocal)
       db.flush().catch(()=>{this.notice('保存失败','请检查本机可用空间。')})
     } catch { this.notice('保存失败','个人设置未写入本机。') }
   }
@@ -1307,6 +1532,96 @@ struct Index {
     this.current = r || {id:'',title:'骑行',date:day(new Date()),minutes:0,km:0,climb:0,note:''}
     this.fields = [this.current.title,this.current.date,r ? String(r.km) : '',r ? String(r.minutes) : '',String(this.current.climb),this.current.note]
     this.go('form')
+  }
+  @State private watchFolder:string=''
+  @State private folderStatus:string=''
+  private imported:Set<string>=new Set()
+  private async chooseFolder() {
+    if(this.saving || this.syncing || this.loading) return
+    if(this.watchFolder) {
+      this.watchFolder=''
+      this.folderStatus='已停止读取文件夹'
+      this.imported.clear()
+      return
+    }
+    try {
+      let ctx=this.getUIContext().getHostContext() as common.UIAbilityContext
+      let folders=await new picker.DocumentViewPicker(ctx).select({maxSelectNumber:1,selectMode:picker.DocumentSelectMode.FOLDER})
+      if(folders.length && this.active) {
+        this.watchFolder=folders[0]
+        this.imported.clear()
+        await this.batchImport(true)
+      }
+    } catch { this.folderStatus='系统不支持目录选择，请使用批量导入。' }
+  }
+  private async batchImport(watch:boolean=false) {
+    let db=this.book
+    if(!db || !this.ready || this.loading || this.syncing || this.saving)return
+    this.saving=true
+    let added=0,skipped=0,failed=0
+    try {
+      let ctx=this.getUIContext().getHostContext() as common.UIAbilityContext
+      let files:string[]=[]
+      if(watch) {
+        let folder=this.watchFolder
+        if(!folder || !this.foreground)return
+        let names=await fs.listFile(folder)
+        for(let name of names) {
+          if(!/^[^/\\]+\.fit$/i.test(name))continue
+          let file=folder.replace(/\/$/,'')+'/'+encodeURIComponent(name)
+          if(!this.imported.has(file)) files.push(file)
+          if(files.length>=50)break
+        }
+        if(!files.length && !this.folderStatus) this.folderStatus='正在监测 · 未发现新 FIT'
+      } else {
+        files=await new picker.DocumentViewPicker(ctx).select({maxSelectNumber:50,fileSuffixFilters:['FIT|.fit']})
+      }
+      if(!files.length)return
+      for(let uri of files) {
+        if(!this.active || (watch && !this.foreground)) break
+        try {
+          let f=await fs.open(uri,fs.OpenMode.READ_ONLY)
+          let bytes:ArrayBuffer
+          try {
+            let size=(await fs.stat(f.fd)).size
+            if(size<14 || size>8388608)throw new Error()
+            bytes=new ArrayBuffer(size)
+            if(await fs.read(f.fd,bytes)!==size) throw new Error()
+          } finally {await fs.close(f)}
+          let fit=fromFit(bytes)
+          let d=fit.detail
+          if(!d || !validRide(fit))throw new Error()
+          let id='fit_'+String(d.started)
+          if(this.rides.some((r:Ride)=>r.id===id || (r.date===fit.date && Math.abs(r.km-fit.km)<0.02 && Math.abs(r.minutes-fit.minutes)<0.05))) {
+            skipped++
+            if(watch)this.imported.add(uri)
+            continue
+          }
+          let row:Ride={id:id,title:fit.title,date:fit.date,km:fit.km,minutes:fit.minutes,climb:fit.climb,note:''}
+          this.storeDetail(id,d)
+          this.saveOriginal(id,bytes)
+          db.putSync(id,JSON.stringify(row))
+          this.rides=this.rides.concat([row])
+          if(watch)this.imported.add(uri)
+          added++
+        } catch {failed++}
+      }
+      await db.flush()
+      this.rides=this.sortRides(this.rides.slice())
+      this.filterData(0)
+      if(watch) {
+        this.folderStatus='正在监测 · 本批新增 '+added+'，重复 '+skipped+'，读取失败 '+failed
+        if(failed && !added && !skipped) {
+          this.folderStatus='无法读取所选目录内的 FIT，已停止。请尝试批量导入。'
+          this.watchFolder=''
+        }
+        return
+      }
+      this.notice('码表记录导入','新增 '+added+' 条，疑似重复 '+skipped+' 条，失败 '+failed+' 条。原件仅保存在本机。')
+    } catch {
+      if(watch){this.watchFolder='';this.folderStatus='目录不可用，已停止监测。请重新选择或使用批量导入。';return}
+      this.notice('未完成导入','请检查文件访问权限和本机空间。')}
+    finally {this.saving=false}
   }
   async pickTrack(fit:boolean=false,patch:boolean=false) {
     if (this.loading) return
@@ -1376,6 +1691,7 @@ struct Index {
     this.syncing=true
     try {
       await this.website.updateProfile(f[0].trim(),Number(f[1]),Number(f[2]),f[4])
+      this.profileLocal=false
       this.nick=this.website.nickname
       this.stature=this.website.stature
       this.mass=this.website.mass
@@ -1407,6 +1723,7 @@ struct Index {
           primaryButton:{value:'取消',action:()=>{}},secondaryButton:{value:'同步',action:()=>{this.pushProfile(draft)}}})
         return
       }
+      this.profileLocal=true
       this.nick = f[0].trim()
       this.stature = f[1].trim()
       this.mass = f[2].trim()
@@ -1790,6 +2107,12 @@ struct Index {
   @Builder
   formView() {
     if (this.selected==='profile') {
+      Row({space:8}) {
+        this.avatarView()
+        Button('换头像').fontSize(14).onClick(()=>{this.chooseAvatar()})
+        if(this.localAvatar){Button('恢复默认').fontSize(13).onClick(()=>{this.resetAvatar()})}
+      }.width('100%')
+      this.hint('优先显示本机选择的图片。未选择时使用顽鹿返回的可用头像或昵称首字。')
       this.inputRow(0,'昵称','请输入昵称',false,24)
       this.inputRow(1,'身高 / cm','选填',true,6)
       this.inputRow(2,'体重 / kg','选填',true,6)
@@ -1814,8 +2137,7 @@ struct Index {
   @Builder
   meView() {
     Row({space:16}) {
-      Text(this.logged && this.nick ? this.nick.slice(0,1) : '骑').fontSize(25).fontColor(Color.White).fontWeight(FontWeight.Bold)
-        .width(62).height(62).textAlign(TextAlign.Center).backgroundColor(this.themeColor()).borderRadius(31)
+      this.avatarView()
       Column({space:6}) {
         Text(this.logged?(this.nick || '顽鹿骑行者'):'登录顽鹿账号').fontSize(20).fontWeight(FontWeight.Bold).fontColor(this.tone.ink).maxLines(1)
         Text(this.logged?'已登录   ·   管理账号与同步':'登录后同步骑行与个人资料').fontSize(13).fontColor(this.tone.muted)
@@ -1834,7 +2156,7 @@ struct Index {
       }
       this.line('个人资料',this.nick || '编辑',()=>{this.editProfile()})
       this.line('我的设备',String(this.units.length),()=>{this.root(0)})
-      this.line('数据同步',this.autoPull?'登录与连接时':'登录时自动',()=>{this.go('sync')})
+      this.line('数据同步',this.intervalMinutes?'前台每 '+this.intervalMinutes+' 分钟':'定时关闭',()=>{this.go('sync')})
       this.line('我的路线','官网与本机',()=>{this.go('shelf')})
     }.backgroundColor(this.tone.card).borderRadius(20)
     this.goalBar(new Stats(filterPeriod(this.rides,2,new Date())).km)
@@ -1843,7 +2165,7 @@ struct Index {
       this.line('软件设置','',()=>{this.go('settings')})
       this.line('隐私与存储','',()=>{this.go('privacy')})
       this.line('使用帮助','',()=>{this.go('help')})
-      this.line('关于骑行助手','v0.9.0',()=>{this.go('about')})
+      this.line('关于骑行助手','v0.10.0',()=>{this.go('about')})
     }.backgroundColor(this.tone.card).borderRadius(20)
   }
   async exportData() {
@@ -1908,19 +2230,27 @@ struct Index {
         this.line('导入 GPX',this.loading?'读取中…':'选择文件',()=>{this.pickTrack()})
         this.line('顽鹿云端同步',this.logged?'已登录':'登录',()=>{this.go('account')})
         this.line('我的路线','官网与本机',()=>{this.go('shelf')})
+        if(canIUse('SystemCapability.FileManagement.UserFileService.FolderSelection')) {
+          this.line('前台自动导入 FIT',this.watchFolder?'停止监测':'选择记录文件夹',()=>{this.chooseFolder()})
+        }
+        this.line('批量导入码表记录',this.saving?'导入中…':'选择多个 FIT',()=>{this.batchImport()})
         this.line('导入 FIT',this.loading?'读取中…':'选择骑行文件',()=>{this.pickTrack(true)})
         this.line('导出骑行数据','JSON',()=>{this.exportData()})
       }.backgroundColor(this.tone.card).borderRadius(20)
-      this.hint('GPX 需包含轨迹点和时间，最大 8 MB。导入后请核对摘要，保存后才会计入统计。')
+      if(this.folderStatus){this.hint(this.folderStatus)}
+      if(canIUse('SystemCapability.FileManagement.UserFileService.FolderSelection')) {
+        this.hint('选择文件夹即导入其中的 FIT，并在本次前台运行期间每 30 秒检查新增文件。只读当前目录，不会自动上传。')
+      }
+      this.hint('批量导入会直接保存选中的 FIT，最多 50 份，每份最大 8 MB。可选手机已可访问的码表文件；蓝牙连接后可同步已上传的云端记录，暂不直接读取码表存储。')
       if (this.error) { Text(this.error).fontColor('#D55343') }
     } else if (this.selected==='privacy') {
       this.heading('本机存储')
-      this.hint('应用将本机路线、个人资料、骑行摘要、偏好设置和已连接设备标识保存在本机。从顽鹿同步账号与运动记录，确认上传或同步资料后会向顽鹿发送原始 FIT 或所选资料，退出后清除内存中的登录令牌。FIT 和 GPX 采样坐标、运动指标保存在本机，删除记录会移除详情。底图随应用安装，查看轨迹和制作路线无需联网。导出的 JSON 包含备注，请妥善保管。')
+      this.hint('应用将本机路线、个人资料、骑行摘要、偏好设置和已连接设备标识保存在本机。从顽鹿同步账号与运动记录，确认后向顽鹿上传 FIT、GPX 或所选资料，退出账号后清除安全存储中的会话令牌。FIT 和 GPX 采样坐标、运动指标保存在本机，删除记录会移除详情。青岛底图随应用安装。切换华为地图将联网加载可视区域，跳转花瓣地图导航会传递起终点。导出的 JSON 包含备注，请妥善保管。')
       this.hint('移除设备不会删除骑行记录。卸载应用可能丢失本机记录，请提前导出。')
       Column() {
         this.line('清空本次连接日志',String(this.logs.length)+' 条',()=>{this.logs=[];this.copyState=''})
         this.line('清除本机个人资料','',()=>{this.getUIContext().showAlertDialog({title:'清除本机个人资料？',message:'清除昵称、身高、体重，重置月目标。保留设备和骑行记录。',
-          primaryButton:{value:'取消',action:()=>{}},secondaryButton:{value:'清除',action:()=>{this.nick='';this.mass='';this.stature='';this.goal='100';this.fields=[];this.persist();this.back()}}})})
+          primaryButton:{value:'取消',action:()=>{}},secondaryButton:{value:'清除',action:()=>{this.nick='';this.resetAvatar();this.mass='';this.stature='';this.goal='100';this.fields=[];this.persist();this.back()}}})})
       }.backgroundColor(this.tone.card).borderRadius(20)
     } else if (this.selected==='help') {
       this.heading('连接设备')
@@ -1931,7 +2261,7 @@ struct Index {
       this.hint('蓝牙通知计数不代表档位。换挡标记仅记录时间，不会发送变速指令。')
     } else {
       Image($r('app.media.bike')).width(76).height(76).borderRadius(20)
-      Text('RideProbe  0.9.0').fontSize(22).fontColor(this.tone.ink).fontWeight(FontWeight.Bold)
+      Text('RideProbe  0.10.0').fontSize(22).fontColor(this.tone.ink).fontWeight(FontWeight.Bold)
       this.hint('独立开发的鸿蒙骑行助手，与迈金和顽鹿无官方关联。')
       this.line('使用帮助','',()=>{this.go('help')})
       this.line('隐私与存储','',()=>{this.go('privacy')})

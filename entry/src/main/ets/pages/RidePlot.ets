@@ -1,3 +1,6 @@
+import { HuaweiMap, offlineManager } from './HuaweiMap'
+import { common } from '@kit.AbilityKit'
+import { petalMaps, mapCommon } from '@kit.MapKit'
 import { util } from '@kit.ArkTS'
 import { MapFrame, Viewport } from './Plot'
 import { drawLocal, MapPen, PlaceHit, places } from './LocalMap'
@@ -65,6 +68,30 @@ class LocalPen implements MapPen {
 
 @Component
 export struct TrackMap {
+  @StorageLink('rideOnlineMap') online:boolean=false
+  @State focusPoint:string=''
+  @State centerRequest:number=0
+  private fallback():void {
+    if(!this.online || this.disposed) return
+    this.online=false
+    this.getUIContext().getPromptAction().showToast({message:'华为地图未加载，请检查联网与应用地图授权。已恢复离线底图。'})
+  }
+  private async manageMaps() {
+    try {
+      await offlineManager(this.getUIContext().getHostContext() as common.UIAbilityContext)
+    } catch {this.getUIContext().getPromptAction().showToast({message:'请在花瓣地图的离线地图管理中下载城市地图。'})}
+  }
+  private async petal() {
+    let ctx=this.getUIContext().getHostContext() as common.UIAbilityContext
+    try {
+      let rows=(this.editing?this.readPlan():this.samples).filter((r:number[])=>Math.abs(r[0])<=85 && Math.abs(r[1])<=180)
+      if(rows.length<2) {await petalMaps.openMapHomePage(ctx);return}
+      let a=rows[0],b=rows[rows.length-1]
+      await petalMaps.openMapRoutePlan(ctx,{originPosition:{latitude:a[0],longitude:a[1]},
+        destinationPosition:{latitude:b[0],longitude:b[1]},vehicleType:petalMaps.VehicleType.CYCLING,
+        coordinateType:mapCommon.CoordinateType.WGS84})
+    } catch {this.getUIContext().getPromptAction().showToast({message:'未能打开花瓣地图，请确认已安装可用版本。'})}
+  }
   samples: number[][] = []
   editing:boolean=false
   full:boolean=false
@@ -149,6 +176,7 @@ export struct TrackMap {
     this.paint()
   }
   addCenter() {
+    if(this.online){this.centerRequest++;return}
     let p=this.frame.move(0,0,0)
     this.addPoint(p.lat.toFixed(7)+','+p.lon.toFixed(7))
   }
@@ -239,7 +267,20 @@ export struct TrackMap {
   }
   build() {
     Column() {
+      Row({space:5}) {
+        Button(this.online?'切回本地':'华为地图').fontSize(13).height(32).layoutWeight(1).padding(2)
+          .backgroundColor('#1767DF').onClick(()=>{this.online=!this.online})
+        Button('离线下载').fontSize(13).height(32).layoutWeight(1).padding(2)
+          .backgroundColor('#E5EEFC').fontColor('#1759B8').onClick(()=>{this.manageMaps()})
+        Button('花瓣地图').fontSize(13).height(32).layoutWeight(1).padding(2).backgroundColor('#E5EEFC').fontColor('#1759B8')
+          .onClick(()=>{this.getUIContext().showAlertDialog({title:'打开花瓣地图？',message:'有轨迹时将起点和终点交给花瓣地图重新规划，不包含途经点。',
+            primaryButton:{value:'取消',action:()=>{}},secondaryButton:{value:'打开',action:()=>{this.petal()}}})})
+      }.width('100%').padding(6).backgroundColor('#F3F7FC')
       Stack({alignContent:Alignment.TopStart}) {
+        if(this.online) {
+          HuaweiMap({editing:this.editing,readPoints:()=>this.editing?this.readPlan():this.samples,revision:this.revision,
+            focus:this.focusPoint,requestCenter:this.centerRequest,select:(point:string)=>this.addPoint(point),fail:():void=>{this.fallback()}})
+        } else {
         Stack({alignContent:Alignment.Center}) {
           Canvas(this.ctx).width('calc(100% + 96vp)').height('calc(100% + 96vp)')
             .onReady(()=>{this.paint()})
@@ -263,6 +304,7 @@ export struct TrackMap {
               .onActionEnd(()=>{this.finishPinch()})
               .onActionCancel(()=>{this.resetTransform()})
           ))
+        }
         if(this.editing) {
           Column({space:3}) {
             Row({space:5}) {
@@ -274,6 +316,7 @@ export struct TrackMap {
             ForEach(this.matches,(hit:PlaceHit)=>{
               Text(hit.name).fontSize(14).fontColor('#183C5B').height(34).width('100%').padding({left:10})
                 .backgroundColor(Color.White).borderRadius(8).onClick(()=>{
+                  this.focusPoint=hit.lat+','+hit.lon+','+Date.now()
                   this.view=new Viewport(hit.lat,hit.lon,15)
                   this.matches=[]
                   this.query=hit.name
@@ -284,6 +327,7 @@ export struct TrackMap {
           Image($r('app.media.map_center')).width(28).height(28).backgroundColor('#DCFFFFFF').borderRadius(14)
             .position({x:'50%',y:'50%'}).translate({x:-14,y:-14}).hitTestBehavior(HitTestMode.None)
         }
+        if(!this.online) {
         Column({space:6}) {
           this.mapButton(this.full?$r('app.media.map_collapse'):$r('app.media.map_expand'),
             this.full?'退出全屏':'全屏地图',true,()=>{this.toggleFull(this.view)})
@@ -299,19 +343,20 @@ export struct TrackMap {
         Text('© OpenStreetMap contributors · openstreetmap.org/copyright')
           .fontSize(10).fontColor('#233447').backgroundColor('#E6FFFFFF').padding(3)
           .position({x:0,y:'100%'}).translate({y:-19}).hitTestBehavior(HitTestMode.None)
+        }
       }.width('100%').height(this.full?'100%':286).layoutWeight(this.full?1:0).clip(true).backgroundColor('#E7EFF5')
       Row({space:5}) {
-        Text(this.status).fontSize(12).fontColor('#415164').layoutWeight(1).maxLines(2)
+        Text(this.online?'华为地图':this.status).fontSize(12).fontColor('#415164').layoutWeight(1).maxLines(2)
         if(this.editing) {
           Button('添加中心点').fontSize(13).height(36).padding({left:10,right:10})
             .backgroundColor('#1464DC').fontColor(Color.White).onClick(()=>{this.addCenter()})
         }
         Button('青岛').fontSize(13).height(36).padding({left:10,right:10}).backgroundColor('#FFFFFF').fontColor('#1759B8')
-          .onClick(()=>{this.view=new Viewport(36.08,120.38,12);this.paint()})
+          .onClick(()=>{this.focusPoint='36.08,120.38,'+Date.now();this.view=new Viewport(36.08,120.38,12);this.paint()})
         Button(this.full?'退出':'全屏').height(36).fontSize(13).padding({left:10,right:10})
           .backgroundColor('#FFFFFF').fontColor('#1759B8').onClick(()=>{this.toggleFull(this.view)})
       }.width('100%').padding(8).backgroundColor('#F3F7FC')
-    }.width('100%').height(this.full?'100%':338).borderRadius(this.full?0:18).clip(true)
+    }.width('100%').height(this.full?'100%':382).borderRadius(this.full?0:18).clip(true)
   }
 }
 

@@ -80,7 +80,7 @@ const view=readFileSync(new URL('../entry/src/main/ets/pages/Index.ets',import.m
 const methods=view.slice(view.indexOf('  async signIn()'),view.indexOf('  @Builder',view.indexOf('  async pull(')))
 const View=new Function('summary','validRide',stripTypeScriptTypes('class View {\n'+methods+'\n}')+';return View')(summary,validRide)
 const db=new Map()
-const app=Object.assign(new View(),{filterData(){},active:true,ready:true,loginName:'fixture',secret:'local-test',
+const app=Object.assign(new View(),{vault:{forget(){}},keepSession(){},pauseAuto(){},filterData(){},active:true,ready:true,loginName:'fixture',secret:'local-test',
   website:{async login(){},async userInfo(){},clear(){}},async enrich(ids){this.enriched=ids},cloud:client,rides:[],listRevision:0,sortRides:rows=>rows,persist(){},
   book:{putSync:(id,raw)=>db.set(id,JSON.parse(raw)),async flush(){}}})
 const first={id:'ride1',start_time:1704067200,total_distance:12000,total_time:1800}
@@ -211,6 +211,13 @@ await website.login('fixture','local-test')
 await website.updateProfile('测试骑友',175,70,'2000-01-01')
 assert.match(requests.at(-2).url,/changeinfo$/)
 assert.match(requests.at(-1).url,/userinfo$/)
+const testRoute='<gpx><trkpt lat="1" lon="2"/></gpx>'
+await assert.rejects(client.uploadRoute(testRoute))
+replies.push('{"code":200}')
+await website.uploadRoute(testRoute)
+assert.match(requests.at(-1).url,/www[.]onelap[.]cn[/]api[/]road[/]upload[/]gpx$/)
+assert.match(requests.at(-1).options.extraData,/name="gpx"/)
+assert.ok(requests.at(-1).options.extraData.includes(testRoute))
 const fit=new Uint8Array(32)
 fit.set([46,70,73,84],8)
 replies.push('{"code":200}')
@@ -218,3 +225,23 @@ await client.uploadFit(fit.buffer)
 assert.match(requests.at(-1).url,/upload[/]fit$/)
 assert.match(new TextDecoder().decode(requests.at(-1).options.extraData),/name="jilu"/)
 console.log('Cloud analysis, profile update with readback and FIT upload mocks passed')
+
+const restart=new Client()
+restart.restore('saved','rotate')
+let rotated=0
+restart.rotated=()=>rotated++
+replies.push({responseCode:401,result:'{"code":401}'},'{"code":200,"data":{"token":"new","refresh_token":"new-refresh"}}',page([],false))
+await restart.list(1)
+assert.equal(rotated,1)
+assert.deepEqual(restart.tokens(),['new','new-refresh'])
+replies.push('{"code":200,"data":{"avatar":"https://img.onelap.cn/avatar.png"}}')
+await restart.userInfo()
+assert.match(restart.avatar,/img.onelap.cn/)
+restart.clear()
+assert.deepEqual(restart.tokens(),['',''])
+assert.equal(restart.avatar,'')
+restart.restore('saved','rotate')
+replies.push('{"code":200,"data":{"avatar":"https://onelap.cn.invalid/avatar.png"}}')
+await restart.userInfo()
+assert.equal(restart.avatar,'')
+console.log('Restored account refresh and avatar origin checks passed')

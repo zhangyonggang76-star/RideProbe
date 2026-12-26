@@ -7,6 +7,10 @@ import { Activity } from './Cloud'
 interface RoadPoint { lat:number; lng:number }
 interface RoadStep { path:RoadPoint[] }
 interface ProfileData {
+  avatar?:string
+  avatar_url?:string
+  head_img?:string
+  user_avatar?:string
   user_name?:string
   sex?:number
   birthday?:string
@@ -161,6 +165,7 @@ export class Onelap {
         this.session=fresh.token.trim()
         this.expired=false
         if(typeof fresh.refresh_token==='string' && fresh.refresh_token) this.renewal=fresh.refresh_token
+        this.rotated()
       }
     }
     throw new Error()
@@ -209,6 +214,11 @@ export class Onelap {
     let p=data.userinfo || data.user_info || data.userInfo || data.user || data.profile || data
     if(String(p.sex)==='0' || String(p.sex)==='1') this.sex=Number(p.sex)===1?'男':'女'
     if(p.birthday && /^\d{4}-\d\d-\d\d/.test(String(p.birthday))) this.birthday=String(p.birthday).slice(0,10)
+    let picture=p.avatar_url || p.avatar || p.user_avatar || p.head_img || ''
+    if(typeof picture==='string') {
+      if(picture.startsWith('//')) picture='https:'+picture
+      if(/^https:\/\/([a-z0-9-]+\.)*(onelap\.cn|magene\.cn|magene\.com)\//i.test(picture)) this.avatar=picture
+    }
     let nick=p.user_name || p.nickname || p.nick_name || p.nickName
     let h=Number(p.height_cm || p.height)
     let w=Number(p.weight_kg || p.weight)
@@ -217,6 +227,14 @@ export class Onelap {
     if (h>=50 && h<=260) this.stature=String(Math.round(h*10)/10)
     if (w>=10 && w<=500) this.mass=String(Math.round(w*10)/10)
   }
+  avatar:string=''
+  tokens():string[] {return [this.session,this.renewal]}
+  restore(token:string,renew:string) {
+    this.clear()
+    this.session=token
+    this.renewal=renew
+  }
+  rotated:()=>void=()=>{}
   private session: string = ''
   private active?: http.HttpRequest
   private generation: number = 0
@@ -232,6 +250,7 @@ export class Onelap {
     } finally { clearTimeout(timer) }
   }
   clear() {
+    this.avatar=''
     this.cookies.clear()
     this.renewal=''
     this.sex=''
@@ -403,6 +422,12 @@ export class Onelap {
     await this.submitOnce('/api/changeinfo',JSON.stringify({user_name:name,height:height,weight:weight,birthday:Math.floor(date.getTime()/1000)}),'application/json')
     await this.userInfo()
     if(this.nickname!==name || Number(this.stature)!==height || Number(this.mass)!==weight || this.birthday!==birth) throw new Error()
+  }
+  async uploadRoute(xml:string) {
+    if(this.site!=='https://www.onelap.cn' || !xml.includes('<trkpt ') || xml.length>8388608) throw new Error()
+    let boundary='----RideProbeGPX'+Date.now().toString(16)
+    let body='--'+boundary+'\r\nContent-Disposition: form-data; name="gpx"; filename="RideProbe.gpx"\r\nContent-Type: application/gpx+xml\r\n\r\n'+xml+'\r\n--'+boundary+'--\r\n'
+    await this.submitOnce('/api/road/upload/gpx',body,'multipart/form-data; boundary='+boundary)
   }
   async uploadFit(data:ArrayBuffer) {
     if(this.site!=='https://u.onelap.cn' || data.byteLength>8388608 || data.byteLength<14 || new DataView(data).getUint32(8)!==0x2e464954) throw new Error()

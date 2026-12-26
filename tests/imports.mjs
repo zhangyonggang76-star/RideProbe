@@ -15,3 +15,21 @@ assert.equal(g.value(time+6000),'—')
 g.observe(packet(16,1),time)
 assert.equal(g.value(time),'—')
 console.log('Gear calibration passed')
+
+const slow=new GearReader()
+const alt=(gear,counter)=>new Uint8Array([10,11,12,counter,gear+40,1,0,0]).buffer
+for(const gear of [3,4,5,3]){
+  slow.begin(gear,time)
+  slow.observe(alt(gear,1),time+100,'06')
+  slow.observe(alt(gear,2),time+12700,'06')
+  slow.finish()
+  time+=16000
+}
+slow.observe(alt(5,3),time,'05')
+assert.equal(slow.value(time),'—')
+slow.observe(alt(5,3),time,'06')
+assert.equal(slow.value(time),'5')
+slow.begin(5,time)
+slow.finish()
+assert.match(slow.status,/未收到/)
+console.log('Slow 06 samples, non-11-byte frames and channel separation passed')
